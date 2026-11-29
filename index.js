@@ -1,10 +1,22 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.2.7
+// inventory-audit-updater-worker — EcomModa v6.3.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+//
+// CHANGELOG v6.3.0 (29-11-2026) — أولويات الجرد: «محجوز ومغلَّف بالكامل» (endpoint جديد `get_audit_shelf`)
+//   🟢 `get_audit_shelf` (GET): مسح **واحد** لكل الأوردرات المفتوحة غير المجهّزة (`status:open fulfillment_status:unfulfilled`)
+//      وبيرجّع `packed`/`unpacked`/`orders` لكل variant — الواجهة بتستخدمه عشان تنزّل الصنف اللي
+//      `available + committed − packed ≤ 0` (محجوز ومغلَّف بالكامل → مالوش لزوم جرد). القياس الحي (29-11-2026):
+//      390 أوردر مفتوح ≈ 8 صفحات × 50، و12,044 أوردر ملغي كان هيدخل لو اتشالت `status:open`.
+//      `fulfillment_status:unfulfilled` **بيشمل الـ partially fulfilled** (قيس: unfulfilled OR partial = unfulfilled).
+//   🔴 `getShelfBreakdown` اتحوّل لـ`scanShelfOrders` (مسح واحد بـ query/سقف صفحات) — **نفس منطق التغليف بالحرف**
+//      للمسارين (منتج واحد / كل المفتوح)، فالتوأم لسه نسختين مش تلاتة. مسار المنتج الواحد ما اتغيّرش ولا حرف في الـ query.
+//   ⛔ سقف `SHELF_SWEEP_MAX_PAGES = 40` (2,000 أوردر ≈ 5× الحالي) — لو اتعدّى بيرجع `truncated: true` والواجهة بتسيب الصفوف
+//      اللي ما اتفحصتش في P1 (جرد زيادة مش ناقص). فشل الـ endpoint مايوقّفش قايمة الأولويات.
+//   `MIN_WORKER_VERSION`/`audit.min` ما اتغيّروا: على Worker أقدم الواجهة بتكمّل من غير تنزيل.
 //
 // CHANGELOG v6.2.7 (26-11-2026) — تحديد مرحلة الأوردر (S1/S2) بنفس منطق أداة التغليف
 //   🔴 `S2_VALUES` القديمة (فيها `Printed` اللي مش موجودة في choice list، وبلا فحص return نشط) اتبدّلت
@@ -132,7 +144,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.2.7';
+const WORKER_VERSION = '6.3.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -222,6 +234,11 @@ const VARIANTS_PER_PAGE = 250;
 // حارس على السحب المفتوح: 40 صفحة × 250 = 10,000 variant. لو المتجر عدّاها،
 // الرد بيرجع `truncated: true` — ممنوع نرجّع قايمة ناقصة في السكوت.
 const MAX_VARIANT_PAGES = 40;
+
+// مسح الأوردرات المفتوحة لأولويات الجرد (`get_audit_shelf`): 50 أوردر/صفحة. الشغل الفعلي = عدد الأوردرات ÷ 50
+// (≈ 8 صفحات النهارده)، والسقف حارس: 40 صفحة + نداء OAuth تفضل تحت حد 50 subrequest في الـ invocation.
+const SHELF_SWEEP_PAGE     = 50;
+const SHELF_SWEEP_MAX_PAGES = 40;
 
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap`
 
@@ -1250,9 +1267,21 @@ function collectDupBarcodes(variants) {
 //    والموظف مش هيشوف غير رقمين مش متفقين بلا أي رسالة.
 async function getShelfBreakdown(env, token, productId) {
   const productIdNumeric = productId.split('/').pop();
+  const { map } = await scanShelfOrders(env, token, {
+    q: `product_id:${productIdNumeric} fulfillment_status:unfulfilled`,
+    label: 'getShelfBreakdown',
+  });
+  return map;
+}
+
+// 🔴 المسح الواحد اللي المسارين بيعدّوا منه (منتج واحد / كل الأوردرات المفتوحة) — منطق التغليف هنا **مرة واحدة**.
+//    `maxPages` اختياري: من غيره السحب مفتوح (سلوك مسار المنتج القديم)؛ ومعاه بيرجع `truncated`.
+async function scanShelfOrders(env, token, { q, label, maxPages = Infinity, pageSize = 50 }) {
   const perVariant = new Map();   // variantId → { packed, unpacked, orders }
   let cursor  = null;
   let hasNext = true;
+  let pages   = 0;
+  let scannedOrders = 0;
 
   const bump = (variantId, field, qty) => {
     if (!perVariant.has(variantId)) perVariant.set(variantId, { packed: 0, unpacked: 0, orders: 0 });
@@ -1262,9 +1291,11 @@ async function getShelfBreakdown(env, token, productId) {
   };
 
   while (hasNext) {
+    if (pages >= maxPages) return { map: perVariant, truncated: true, pages, scannedOrders };
+
     const gql = `
-      query ShelfBreakdown($q: String!, $after: String) {
-        orders(first: 50, query: $q, after: $after, sortKey: CREATED_AT, reverse: true) {
+      query ShelfBreakdown($q: String!, $after: String, $n: Int!) {
+        orders(first: $n, query: $q, after: $after, sortKey: CREATED_AT, reverse: true) {
           nodes {
             id cancelledAt
             manual_status: metafield(namespace: "custom", key: "manual_status") { value }
@@ -1298,11 +1329,10 @@ async function getShelfBreakdown(env, token, productId) {
       }
     `;
 
-    const data = await shopifyGQL(env, token, gql, {
-      q: `product_id:${productIdNumeric} fulfillment_status:unfulfilled`,
-      after: cursor,
-    }, 'getShelfBreakdown');
+    const data = await shopifyGQL(env, token, gql, { q, after: cursor, n: pageSize }, label);
     const { nodes, pageInfo } = data.data.orders;
+    pages++;
+    scannedOrders += nodes.length;
 
     for (const order of nodes) {
       if (order.cancelledAt) continue;
@@ -1339,7 +1369,7 @@ async function getShelfBreakdown(env, token, productId) {
     cursor  = pageInfo.endCursor;
   }
 
-  return perVariant;
+  return { map: perVariant, truncated: false, pages, scannedOrders };
 }
 
 // ─── §BULK::getLiveQuantities — الأرصدة في لحظة المقارنة، مش لحظة الفهرس ───
@@ -1707,6 +1737,25 @@ export default {
           ok: true, variants, count: variants.length,
           truncated, scanned, pages, skippedNoLevel,
           cap: MAX_VARIANT_PAGES * VARIANTS_PER_PAGE,
+        }, 200, request);
+      }
+
+      // ── أولويات الجرد: المغلَّف/غير المغلَّف لكل variant — مسح واحد لكل الأوردرات المفتوحة ──
+      // قراءة بحتة ومنفصلة عن get_audit_priorities (فشلها مايوقّفش القايمة). `status:open` إلزامية:
+      // من غيرها 12k أوردر ملغي بيدخلوا (قياس 29-11-2026). الواجهة بتنزّل الصنف لو packed ≥ committed بس.
+      if (action === 'get_audit_shelf') {
+        const { map, truncated, pages, scannedOrders } = await scanShelfOrders(env, token, {
+          q: 'status:open fulfillment_status:unfulfilled',
+          label: 'getAuditShelf',
+          maxPages: SHELF_SWEEP_MAX_PAGES,
+          pageSize: SHELF_SWEEP_PAGE,
+        });
+        const shelf = {};
+        for (const [vid, rec] of map) shelf[vid] = rec;
+        return json({
+          ok: true, at: new Date().toISOString(), shelf,
+          variants: map.size, truncated, pages, scannedOrders,
+          cap: SHELF_SWEEP_MAX_PAGES * SHELF_SWEEP_PAGE,
         }, 200, request);
       }
 

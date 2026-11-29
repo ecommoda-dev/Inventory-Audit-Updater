@@ -8,7 +8,7 @@
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.2.7` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.3.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -32,6 +32,7 @@
 | `get_details` | الأوردرات الغير مجهّزة لصنف — بيرجّع `orderId` الرقمي كمان |
 | `get_audit_date` | آخر تاريخ/موظف/ملاحظات جرد لصنف |
 | `get_audit_priorities` | قايمة أولويات الجرد + `truncated` لو عدّى السقف |
+| `get_audit_shelf` | **أولويات** — `packed`/`unpacked`/`orders` لكل variant من مسح واحد للأوردرات المفتوحة غير المجهّزة (`status:open`) + `truncated`/`cap` (من v6.3.0) |
 | `get_bulk_index` | **جماعي** — باركودات كل المتغيّرات الصالحة للجرد (بدون SKU · not tracked · **موقوف (`custom.suspended=true` على المنتج/المقاس) مستثنى من كل مسارات الأداة** من v6.2.1 — **حالة المنتج مش معيار** من v6.1.2) + أرصدة **مبدئية** + `dupBarcodes`  + `truncated` + السقوف |
 | `bulk_compare` | **جماعي** — الأرصدة الحيّة **والمغلَّف** في نداء واحد ولحظة واحدة (POST) + `at` |
 | `bulk_adjust` | **جماعي** — الكتابة الجماعية (POST) بقيمة مطلقة + `changeFromQuantity` |
@@ -344,6 +345,7 @@ git show 7f0cce9:index.html
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
 
 اتغيّر في v6.14.3: نافذة الباركودات المتكررة — شيل عمود المنتج وسطر «N أصناف»، أصناف الباركود جنب بعض في صف واحد والمقاس (آخر جزء من الـ SKU) بالأحمر.
+اتغيّر في Worker v6.3.0 (29-11-2026): **`get_audit_shelf` (جديد)** — مسح واحد لـ`status:open fulfillment_status:unfulfilled` (≈ ٣٩٠ أوردر ≈ ٨ صفحات؛ من غير `status:open` ١٢٬٠٠٠ ملغي) بيرجّع المغلَّف/غير المغلَّف لكل variant؛ الواجهة (هب v1.83.0) بتنزّل صنف P1/P2 لو `packed ≥ committed` لشريحة «🔒 محجوز ومغلَّف بالكامل». `getShelfBreakdown` بقى فوق `scanShelfOrders` (منطق التغليف مرة واحدة). سقف `SHELF_SWEEP_MAX_PAGES = 40` → `truncated`. `fulfillment_status:unfulfilled` بيشمل الـpartial (مقيس). `min` ما اتغيّرش. ⚠️ سكيما الأدمن 2026-10 بتعتبر `LineItem.fulfillableQuantity` deprecated — الـ Worker على `2026-01` ولسه شغّال، بس لازم يتراجع قبل ترقية النسخة.
 اتغيّر في Worker v6.2.7 (26-11-2026): **تحديد المرحلة S1/S2 بقى بـ`resolveOrderStage` = نسخة طبق الأصل من `analyzeStage` في `Orders-Packing-Checker` v2.8.0** (`S2_VALUES` من غير `Printed` + فحص return نشط) في `getUnfulfilledOrders` و`getShelfBreakdown` مع بعض. ⚠️ **بيغيّر «المتوقع على الرف»** لأوردر S2 حالته `Shipped` ولسه فيه return `OPEN` (كان بيتحسب S1). أي تعديل في المنطق ده يتعمل في الريبوهين (درس R1).
 اتغيّر في Worker v6.2.6 (26-11-2026): **`get_details` بيرجّع `courier` (المندوب — `custom.courier` خام) بدل `zone`** — حقل عرض بس.
 اتغيّر في Worker v6.2.5 (26-11-2026): **`get_details` بيرجّع لكل أوردر `s1Status` · `s2Status` · `zone` · `whereaboutsS1` · `whereaboutsS2`** (خام من شوبيفاي — حقول عرض بس، منطق التغليف والتوأم `getShelfBreakdown` ما اتلمسوش). الواجهة (هب v1.82.0) بتعرضهم في جدول الأوردرات غير المشحونة. `min` في الهب فضل `6.2.1` (على Worker أقدم الأعمدة بتبان «—»). ⚠️ لاحظ: `S2_VALUES` فيها `Printed` (مش قيمة صالحة) وناقصها `Shipped`/`In-Return`/`Returned` — **مفتوح لقرار أحمد** (بيحرّك حساب «على الرف»).
