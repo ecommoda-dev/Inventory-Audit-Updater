@@ -1,10 +1,14 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.4.0
+// inventory-audit-updater-worker — EcomModa v6.5.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+//
+// CHANGELOG v6.5.0 (02-12-2026) — `archive_product` (POST): أرشفة منتج لون من تاب «جرد لون كامل».
+//   🔴 الحارس في الـ Worker: بيقرا Available حيًّا من LOCATION_ID لكل المتغيّرات ويرفض (صفر كتابة) لو أي واحد ≠ 0.
+//   🔴 يحتاج صلاحية `write_products` في الـ Custom App (diag بيقول). صفر `type` جديد: صف `ok` + `extra.mode='archive'`.
 //
 // CHANGELOG v6.4.0 (02-12-2026) — «جرد لون كامل»: endpoint جديد `get_color_variants` + `scope` في `bulk_adjust`
 //   🟢 `get_color_variants?code=CO1` (GET): كل متغيّرات الكود (بادئة `sku:CODE*` — البحث بالعبارة `sku:"CO1 / Beige"` بيرجّع صفر، مقيس)
@@ -152,7 +156,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.4.0';
+const WORKER_VERSION = '6.5.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -1043,6 +1047,60 @@ async function setAuditMetafields(env, token, variantId, employee, notes) {
   return { auditDate: now, written: result.metafields.length };
 }
 
+
+// ── Archive product (v6.5.0 — زرار «أرشفة» في تاب جرد لون كامل) ─────────────────
+// 🔴 الحارس هنا **في الـ Worker** مش في الواجهة: الواجهة لقطة، والرصيد بيتقرا حيًّا
+//    من `LOCATION_ID` وقت النداء. أي متغيّر `available ≠ 0` = رفض كامل قبل أي كتابة.
+// الأرشفة قابلة للرجوع (الحالة ترجع Active من الأدمن) — مش زي `orderCancel`.
+async function archiveProduct(env, token, productId) {
+  const loc = requireLocationId(env);
+  const q = `
+    query($id: ID!, $loc: ID!) {
+      product(id: $id) {
+        id title status
+        variants(first: 100) {
+          pageInfo { hasNextPage }
+          nodes {
+            sku
+            inventoryItem {
+              inventoryLevel(locationId: $loc) { quantities(names: ["available"]) { name quantity } }
+            }
+          }
+        }
+      }
+    }`;
+  const d = await shopifyGQL(env, token, q, { id: productId, loc }, 'archive:read');
+  const p = d.data?.product;
+  if (!p) throw new Error('المنتج مش موجود على شوبيفاي');
+  if (p.variants?.pageInfo?.hasNextPage) {
+    throw new Error('المنتج فيه أكتر من ١٠٠ متغيّر — مش مدعوم، أرشفه من الأدمن');
+  }
+  const nonZero = [];
+  for (const v of (p.variants?.nodes || [])) {
+    const qs = v.inventoryItem?.inventoryLevel?.quantities || [];
+    const av = Number((qs.find(x => x.name === 'available') || {}).quantity) || 0;
+    if (av !== 0) nonZero.push(`${v.sku || '—'}: ${av}`);
+  }
+  if (nonZero.length) {
+    const err = new Error(`ممنوع الأرشفة — فيه رصيد Available مش صفر (${nonZero.join(' · ')})`);
+    err.code = 'NOT_ZERO';
+    throw err;
+  }
+  if (p.status === 'ARCHIVED') return { title: p.title, already: true };
+
+  const m = `
+    mutation($input: ProductInput!) {
+      productUpdate(input: $input) { product { id status } userErrors { field message } }
+    }`;
+  const r = await shopifyGQL(env, token, m, { input: { id: productId, status: 'ARCHIVED' } }, 'productUpdate');
+  const ue = r.data?.productUpdate?.userErrors || [];
+  if (ue.length) throw new Error('productUpdate: ' + ue.map(e => e.message).join(' | '));
+  if (r.data?.productUpdate?.product?.status !== 'ARCHIVED') {
+    throw new Error('productUpdate: شوبيفاي ما أكدتش إن الحالة بقت ARCHIVED');
+  }
+  return { title: p.title, already: false };
+}
+
 // ── Adjust inventory ──────────────────────────────────────────────────────────
 // ⚠️ الفعل ده **مالوش رجعة** — أي تحقق ممكن يتعمل بيتعمل قبله (Step 5A ⑩①)
 async function adjustInventory(env, token, inventoryItemId, delta) {
@@ -1709,7 +1767,7 @@ export default {
             const d = await shopifyGQL(env, diagToken,
               `{ currentAppInstallation { accessScopes { handle } } }`, {}, 'diag:scopes');
             const scopes = (d.data?.currentAppInstallation?.accessScopes || []).map(s => s.handle);
-            const needed = ['read_products', 'write_inventory', 'read_orders'];
+            const needed = ['read_products', 'write_products', 'write_inventory', 'read_orders'];
             const missing = needed.filter(s => !scopes.includes(s));
             push(missing.length === 0, 'شوبيفاي: الصلاحيات',
               missing.length ? `ناقصة: ${missing.join(' · ')} — المتاح: ${scopes.join(' · ')}`
@@ -2250,6 +2308,40 @@ export default {
           error: errorMsg,
           adjustment, auditDate,
         }, 200, request);
+      }
+
+      if (action === 'archive_product') {
+        if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
+        const body = await request.json().catch(() => ({}));
+        const employee = body.employee || '';
+        const label    = String(body.label || '').slice(0, 120);
+        const ids      = [...new Set((Array.isArray(body.productIds) ? body.productIds : []).map(String))];
+        if (!ids.length || ids.length > 5 || ids.some(x => !/^gid:\/\/shopify\/Product\/\d+$/.test(x))) {
+          return json({ ok: false, error: 'productIds مطلوبة (١–٥ معرّفات صالحة)' }, 400, request);
+        }
+        const results = [];
+        for (const pid of ids) {
+          let status = 'success', error = null, title = null, already = false, code = null;
+          try { const r = await archiveProduct(env, token, pid); title = r.title; already = r.already; }
+          catch (e) { status = 'error'; error = e.message; code = e.code || null; }
+          let logged = true, logError = null;
+          if (status === 'success' && !already) {
+            try {
+              await writeLog(env.DB, {
+                tool: TOOL_NAME, type: LOG_TYPE_OK,
+                timestamp: new Date().toISOString(),
+                employee: employee || null,
+                sku: label || null, productTitle: title || null,
+                delta: 0, valueBefore: 0, valueAfter: 0,
+                notes: 'أرشفة المنتج (كل الـ Available = 0)',
+                extra: { result: 'success', mode: 'archive', scope: 'color', productId: pid, actions: ['productUpdate: ARCHIVED'] },
+              });
+            } catch (e) { logged = false; logError = e.message; }
+          }
+          results.push({ productId: pid, status, already, error, code, title, logged, logError });
+        }
+        // ok:true دايمًا — النتيجة لكل منتج في `results[].status` (ok:false كان هيضيّع رسالة الرفض في الواجهة)
+        return json({ ok: true, allOk: results.every(r => r.status !== 'error'), results }, 200, request);
       }
 
       if (action === 'set_audit_date') {
