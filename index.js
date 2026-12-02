@@ -2340,7 +2340,8 @@ export default {
           }
           results.push({ productId: pid, status, already, error, code, title, logged, logError });
         }
-        return json({ ok: results.every(r => r.status !== 'error'), results }, 200, request);
+        // ok:true دايمًا — النتيجة لكل منتج في `results[].status` (ok:false كان هيضيّع رسالة الرفض في الواجهة)
+        return json({ ok: true, allOk: results.every(r => r.status !== 'error'), results }, 200, request);
       }
 
       if (action === 'set_audit_date') {
