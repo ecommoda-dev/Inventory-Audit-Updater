@@ -1,10 +1,18 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.3.0
+// inventory-audit-updater-worker — EcomModa v6.4.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+//
+// CHANGELOG v6.4.0 (02-12-2026) — «جرد لون كامل»: endpoint جديد `get_color_variants` + `scope` في `bulk_adjust`
+//   🟢 `get_color_variants?code=CO1` (GET): كل متغيّرات الكود (بادئة `sku:CODE*` — البحث بالعبارة `sku:"CO1 / Beige"` بيرجّع صفر، مقيس)
+//      بأرقام `LOCATION_ID` + `last_stock_audit_date/_employee` + الباركود + صورة المنتج + حالة المنتج. تصفيح لحد
+//      `COLOR_MAX_PAGES` صفحات و`truncated` صريح. الموقوف مستبعَد. الواجهة هي اللي بتحلّل الـ SKU وتجمّع الألوان.
+//      فلترة الكود بالظبط (السيجمنت الأول == الكود) هنا كمان عشان `CO1*` ما يجيبش `CO10`.
+//   🟢 `bulk_adjust` بيقبل `scope` اختياري من قايمة بيضا (`color` بس) ويكتبه في `extra.scope` — `extra.mode` لسه `bulk`، صفر `type` جديد.
+//   ⛔ `get_bulk_index` · `bulk_compare` · باقي المسارات ما اتلمستش. `audit.min` في الهب → 6.4.0 (التاب الجديد معتمد على الـ endpoint).
 //
 // CHANGELOG v6.3.0 (29-11-2026) — أولويات الجرد: «محجوز ومغلَّف بالكامل» (endpoint جديد `get_audit_shelf`)
 //   🟢 `get_audit_shelf` (GET): مسح **واحد** لكل الأوردرات المفتوحة غير المجهّزة (`status:open fulfillment_status:unfulfilled`)
@@ -144,7 +152,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.3.0';
+const WORKER_VERSION = '6.4.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -234,6 +242,12 @@ const VARIANTS_PER_PAGE = 250;
 // حارس على السحب المفتوح: 40 صفحة × 250 = 10,000 variant. لو المتجر عدّاها،
 // الرد بيرجع `truncated: true` — ممنوع نرجّع قايمة ناقصة في السكوت.
 const MAX_VARIANT_PAGES = 40;
+
+// «جرد لون كامل» (`get_color_variants`): كود واحد = عشرات الأصناف عادةً (≈٣٣ لـ CO1 — ٧ ألوان × ٤–٥ مقاسات).
+// 3 صفحات × 250 = 750 صنف سقف حارس (≈ ٢٠× أكبر كود معروف)، ولو اتعدّى بيرجع `truncated: true` — ممنوع قايمة ناقصة في السكوت.
+const COLOR_MAX_PAGES = 3;
+const COLOR_CODE_RE   = /^[A-Za-z0-9._-]{1,40}$/;   // الكود بيدخل في query البحث — مفيش اقتباس ولا `*` ولا `:` ولا مسافة
+const BULK_SCOPES     = new Set(['color']);            // قيم `scope` المسموحة في `bulk_adjust`
 
 // مسح الأوردرات المفتوحة لأولويات الجرد (`get_audit_shelf`): 50 أوردر/صفحة. الشغل الفعلي = عدد الأوردرات ÷ 50
 // (≈ 8 صفحات النهارده)، والسقف حارس: 40 صفحة + نداء OAuth تفضل تحت حد 50 subrequest في الـ invocation.
@@ -1252,6 +1266,85 @@ function collectDupBarcodes(variants) {
   return dups;
 }
 
+// ─── §COLOR::getColorVariants — كل متغيّرات كود واحد (جرد لون كامل) ───
+// 🔴 البحث بادئة `sku:CODE*` — مش عبارة. قياس حي (02-12-2026): `sku:"CO1 / Beige"` = صفر نتيجة،
+//    `sku:CO1*` = كل أصناف الكود. فالتجميع بالـ لون بيتم في الواجهة من الـ SKU.
+// ⚠️ الـ SKU ممكن يبقى فيه مسافتين (`CO1 / Beige  / 44`) — بنقارن السيجمنت الأول بعد trim وحروف صغيرة.
+async function getColorVariants(env, token, code) {
+  const locationGid = requireLocationId(env);
+  const want = code.toLowerCase();
+  const variants = [];
+  let cursor = null, hasNext = true, pages = 0, scanned = 0, skippedNoLevel = 0, otherCodes = 0;
+
+  while (hasNext) {
+    if (pages >= COLOR_MAX_PAGES) {
+      return { variants, truncated: true, scanned, pages, skippedNoLevel, otherCodes };
+    }
+    const gql = `
+      query ColorVariants($cursor: String, $n: Int!, $q: String!, $loc: ID!) {
+        productVariants(first: $n, after: $cursor, query: $q) {
+          nodes {
+            id sku barcode title
+            suspended: metafield(namespace: "custom", key: "suspended") { value }
+            product {
+              id status title vendor
+              featuredImage { url }
+              suspended: metafield(namespace: "custom", key: "suspended") { value }
+            }
+            last_audit_date: metafield(namespace: "custom", key: "last_stock_audit_date") { value }
+            last_audit_employee: metafield(namespace: "custom", key: "last_stock_audit_employee") { value }
+            inventoryItem {
+              id tracked
+              inventoryLevel(locationId: $loc) {
+                quantities(names: ["available", "committed", "on_hand"]) { name quantity }
+              }
+            }
+          }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    `;
+    const data = await shopifyGQL(
+      env, token, gql, { cursor, n: VARIANTS_PER_PAGE, q: `sku:${code}*`, loc: locationGid }, 'getColorVariants'
+    );
+    const { nodes, pageInfo } = data.data.productVariants;
+    pages++; scanned += nodes.length;
+
+    for (const v of nodes) {
+      const sku = (v.sku || '').trim();
+      if (!sku) continue;
+      // `CO1*` بيجيب `CO10`… — السيجمنت الأول لازم يساوي الكود بالظبط
+      const first = sku.split('/')[0].trim().toLowerCase();
+      if (first !== want) { otherCodes++; continue; }
+      if (!v.inventoryItem?.tracked) continue;
+      if (isSuspendedNode(v))        continue;
+      if (!v.inventoryItem.inventoryLevel) { skippedNoLevel++; continue; }
+
+      const levels = v.inventoryItem.inventoryLevel.quantities || [];
+      const getQty = name => { const f = levels.find(l => l.name === name); return f !== undefined ? f.quantity : null; };
+      variants.push({
+        variantId:         v.id,
+        productId:         v.product.id,
+        inventoryItemId:   v.inventoryItem.id,
+        sku,
+        barcode:           (v.barcode || '').trim() || null,
+        variantTitle:      v.title || '',
+        productTitle:      v.product.title || '',
+        productStatus:     v.product.status || null,
+        vendor:            v.product.vendor || '',
+        image:             v.product.featuredImage?.url || null,
+        available:         getQty('available'),
+        committed:         getQty('committed'),
+        onHand:            getQty('on_hand'),
+        lastAuditDate:     v.last_audit_date?.value || null,
+        lastAuditEmployee: v.last_audit_employee?.value || null,
+      });
+    }
+    hasNext = pageInfo.hasNextPage; cursor = pageInfo.endCursor;
+  }
+  return { variants, truncated: false, scanned, pages, skippedNoLevel, otherCodes };
+}
+
 // ─── §BULK::getShelfBreakdown — القطع المغلَّفة مقابل اللي لسه على الرف ───
 //
 // 🔴 التوأم المقصود لـ `getUnfulfilledOrders` فوق — **نفس المنطق بالحرف**
@@ -1759,6 +1852,22 @@ export default {
         }, 200, request);
       }
 
+      // ── «جرد لون كامل»: كل متغيّرات الكود (قراءة بحتة) — الواجهة بتجمّع الألوان من الـ SKU ──
+      if (action === 'get_color_variants') {
+        const code = (url.searchParams.get('code') || '').trim();
+        if (!COLOR_CODE_RE.test(code)) {
+          return json({ ok: false, error: 'code مطلوب (حروف/أرقام/نقطة/شرطة بس، لحد 40)' }, 400, request);
+        }
+        const r = await getColorVariants(env, token, code);
+        return json({
+          ok: true, code, variants: r.variants, count: r.variants.length,
+          truncated: r.truncated, scanned: r.scanned, pages: r.pages,
+          skippedNoLevel: r.skippedNoLevel, otherCodes: r.otherCodes,
+          cap: COLOR_MAX_PAGES * VARIANTS_PER_PAGE,
+          at: new Date().toISOString(),
+        }, 200, request);
+      }
+
       // ─── §BULK — الجرد الجماعي ───────────────────────────
       //
       // تلات endpoints بيتنادوا بالترتيب ده من التاب الجماعي:
@@ -1890,6 +1999,8 @@ export default {
 
         const employee = body.employee || '';
         const batchId  = String(body.batchId || '').slice(0, 48) || null;
+        // قايمة بيضا — أي قيمة تانية بتتتجاهل (مفيش نص حر داخل `extra`)
+        const scope    = BULK_SCOPES.has(body.scope) ? body.scope : null;
         const items    = Array.isArray(body.items) ? body.items : [];
 
         if (!items.length) return json({ ok: false, error: 'items مطلوبة' }, 400, request);
@@ -2024,6 +2135,7 @@ export default {
               extra: {
                 result: status, actions, warnings, error: errorMsg,
                 mode: 'bulk', batchId, stale,
+                ...(scope ? { scope } : {}),
                 counted:   p.counted,
                 expected:  p.expected,
                 available: p.availableAtScan,
