@@ -4,11 +4,11 @@
 
 > 🗑️ **18-11-2026 — الواجهة المستقلة (`index.html`) اتحذفت** (قرار أحمد). الريبو بقى **Worker فقط**، والواجهة الوحيدة `Inventory-Audit-Updater.html` في `Warehouse-Operations-Center`. رابط GitHub Pages القديم بيدّي `404` **بلا إعادة توجيه**، ومفيش نقطة رجوع مستقلة. ⚠️ أي ذكر تحت لـ«الواجهة المستقلة» / `index.html` / «نقطة رجوع» بيوصف الوضع **قبل الحذف** (تاريخي) — وأي تعديل واجهة بيتعمل في الهب بس.
 
-![version](https://img.shields.io/badge/version-v2.4.0-blue)
+![version](https://img.shields.io/badge/version-v2.5.0-blue)
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.3.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.4.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -33,6 +33,7 @@
 | `get_audit_date` | آخر تاريخ/موظف/ملاحظات جرد لصنف |
 | `get_audit_priorities` | قايمة أولويات الجرد + `truncated` لو عدّى السقف |
 | `get_audit_shelf` | **أولويات** — `packed`/`unpacked`/`orders` لكل variant من مسح واحد للأوردرات المفتوحة غير المجهّزة (`status:open`) + `truncated`/`cap` (من v6.3.0) |
+| `get_color_variants` | **جرد لون كامل** — كل أصناف كود واحد (`?code=CO1` · بادئة `sku:CODE*`) بأرقام `LOCATION_ID` + `last_stock_audit_date/_employee` + باركود + صورة + حالة المنتج + `truncated`/`cap` (من v6.4.0) |
 | `get_bulk_index` | **جماعي** — باركودات كل المتغيّرات الصالحة للجرد (بدون SKU · not tracked · **موقوف (`custom.suspended=true` على المنتج/المقاس) مستثنى من كل مسارات الأداة** من v6.2.1 — **حالة المنتج مش معيار** من v6.1.2) + أرصدة **مبدئية** + `dupBarcodes`  + `truncated` + السقوف |
 | `bulk_compare` | **جماعي** — الأرصدة الحيّة **والمغلَّف** في نداء واحد ولحظة واحدة (POST) + `at` |
 | `bulk_adjust` | **جماعي** — الكتابة الجماعية (POST) بقيمة مطلقة + `changeFromQuantity` |
@@ -76,6 +77,20 @@ type  : ok · adjustment · login · logout
 
 > `already` و`rejected` **مش منطبقين هنا** — كل نداء كتابة في الأداة دي بيحاول
 > فعل حقيقي، مفيش مسار بيتوقف قبل المحاولة.
+
+## جرد لون كامل (`get_color_variants` — من v6.4.0)
+
+> تاب «جرد لون كامل» في الهب (v1.85.0). **قراءة بحتة** + `scope` اختياري في `bulk_adjust` — باقي المسارات ما اتلمست.
+
+- 🔴 **البحث بادئة مش عبارة** — قياس حي 02-12-2026: `sku:"CO1 / Beige"` = **صفر**، `sku:CO1*` = كل أصناف الكود (٣٣ صنف · ٧ ألوان). ✅ الأكواد بشرطة (`RN-AD-115*` · `FL-PO-10*`) اتجرّبت وشغّالة. فالـ Worker بيرجّع الكود كله والواجهة بتحلّل الـ SKU (`CODE / COLOR / SIZE`) وبتجمّع الألوان.
+- ⚠️ **الـ SKU ممكن يبقى فيه مسافتين** (`CO1 / Beige  / 44`) وحروف مختلطة (`black x black` · `Black x grey` · `×`) — التطبيع في الواجهة، والـ Worker بيقارن السيجمنت الأول (`trim` + حروف صغيرة) بس عشان `CO1*` ما يجيبش `CO10`.
+- `COLOR_CODE_RE` بيحمي الـ query (مفيش اقتباس/`*`/`:`/مسافة في الكود). السقف `COLOR_MAX_PAGES = 3` × 250 → `truncated: true` ممنوع تتبلع.
+- **`scope`:** `bulk_adjust` بيقبل `scope: 'color'` من قايمة بيضا (`BULK_SCOPES`) ويكتبه في `extra.scope`. `extra.mode` لسه `bulk` وصفر `type` جديد:
+  ```sql
+  SELECT * FROM logs WHERE tool='inventory_audit' AND json_extract(extra,'$.scope')='color';
+  ```
+- «مظبوط» في التاب = `bulk_adjust` بـ`delta = 0` → `setAuditMetafields` + صف `ok` من غير `inventorySetQuantities` (صفر لمس للمخزون).
+- 🟡 **ما اتجرّبش على كتابة حقيقية** — الفحص على Worker وهمي (mock fetch) + قراءة حية بالـ MCP للاستعلام بس.
 
 ## الجرد الجماعي (`§BULK` — من v6.0.0)
 
@@ -345,6 +360,7 @@ git show 7f0cce9:index.html
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
 
 اتغيّر في v6.14.3: نافذة الباركودات المتكررة — شيل عمود المنتج وسطر «N أصناف»، أصناف الباركود جنب بعض في صف واحد والمقاس (آخر جزء من الـ SKU) بالأحمر.
+اتغيّر في Worker v6.4.0 (02-12-2026): **`get_color_variants` (جديد)** + `scope` في `bulk_adjust` — تاب «جرد لون كامل» في الهب v1.85.0 (`audit.min` → `6.4.0`). التفاصيل في قسم «جرد لون كامل» فوق.
 اتغيّر في Worker v6.3.0 (29-11-2026): **`get_audit_shelf` (جديد)** — مسح واحد لـ`status:open fulfillment_status:unfulfilled` (≈ ٣٩٠ أوردر ≈ ٨ صفحات؛ من غير `status:open` ١٢٬٠٠٠ ملغي) بيرجّع المغلَّف/غير المغلَّف لكل variant؛ الواجهة (هب v1.83.0) بتنزّل صنف P1/P2 لو `packed ≥ committed` لشريحة «🔒 محجوز ومغلَّف بالكامل». `getShelfBreakdown` بقى فوق `scanShelfOrders` (منطق التغليف مرة واحدة). سقف `SHELF_SWEEP_MAX_PAGES = 40` → `truncated`. `fulfillment_status:unfulfilled` بيشمل الـpartial (مقيس). `min` ما اتغيّرش. ⚠️ سكيما الأدمن 2026-10 بتعتبر `LineItem.fulfillableQuantity` deprecated — الـ Worker على `2026-01` ولسه شغّال، بس لازم يتراجع قبل ترقية النسخة.
 اتغيّر في Worker v6.2.7 (26-11-2026): **تحديد المرحلة S1/S2 بقى بـ`resolveOrderStage` = نسخة طبق الأصل من `analyzeStage` في `Orders-Packing-Checker` v2.8.0** (`S2_VALUES` من غير `Printed` + فحص return نشط) في `getUnfulfilledOrders` و`getShelfBreakdown` مع بعض. ⚠️ **بيغيّر «المتوقع على الرف»** لأوردر S2 حالته `Shipped` ولسه فيه return `OPEN` (كان بيتحسب S1). أي تعديل في المنطق ده يتعمل في الريبوهين (درس R1).
 اتغيّر في Worker v6.2.6 (26-11-2026): **`get_details` بيرجّع `courier` (المندوب — `custom.courier` خام) بدل `zone`** — حقل عرض بس.
