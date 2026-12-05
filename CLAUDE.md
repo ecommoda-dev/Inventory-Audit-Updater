@@ -8,7 +8,7 @@
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.6.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.7.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -360,6 +360,7 @@ git show 7f0cce9:index.html
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
 
 اتغيّر في v6.14.3: نافذة الباركودات المتكررة — شيل عمود المنتج وسطر «N أصناف»، أصناف الباركود جنب بعض في صف واحد والمقاس (آخر جزء من الـ SKU) بالأحمر.
+اتغيّر في Worker v6.7.0 (05-12-2026): **تخفيف حمل الـ Custom App** — كاش توكن OAuth ١٠ دقايق + retry · `queryCost` ({calls, requestedTotal, actualTotal, maxRequestedPerCall, throttle}) في `get_audit_priorities`/`get_audit_shelf`/`get_bulk_index` (قياس بس) · **كاش ٥ دقايق لـ `get_audit_priorities`** في ذاكرة الـ isolate (`?refresh=1` يتخطّاه، والكتابة بتمسحه، والمقطوع مابيتكاشّش) + `cached`/`cachedAt`. ⚠️ best-effort (مفيش Cache API على workers.dev). `audit.min` ما اتغيّرش.
 اتغيّر في Worker v6.6.0 (03-12-2026): **تاب «أولويات المنتجات»** (هب v1.96.0) + سقوف + توحيد الكمية. ① `get_audit_priorities` بيرجّع `productStatus` + `elapsedMs` (حقل جديد، مابيكسرش) — المؤرشف **ظاهر** والفلترة في الواجهة بقرار أحمد. ② `MAX_VARIANT_PAGES` ٤٠ → ١٠٠ (٢٥٬٠٠٠) و`SHELF_SWEEP_MAX_PAGES` ٤٠ → ١٠٠ (٥٬٠٠٠ أوردر) — حساب Cloudflare **Paid** (`ecommoda-constants` §2) فالـ٤٠ كان حارس متحفّظ؛ ⚠️ `MAX_VARIANT_PAGES` مشترك مع `get_bulk_index` (رده ≈ ٣ ميجا لكل ١٠ آلاف متغيّر). ③ مسح التغليف بـ`fulfillment_status:unfulfilled -status:cancelled` بدل `status:open` (٥٣٣ = ٥٣٣ يوم القياس؛ بيمسك استبدال مقفول فيه بديل لسه ما اتشحنش). ④ كمية S2 = `unfulfilledQuantity` (Rule 18) في `scanShelfOrders` **والتوأم `getUnfulfilledOrders`** مع بعض — `fulfillableQuantity` deprecated. `audit.min` ما اتغيّرش (`6.4.0`).
 اتغيّر في Worker v6.4.0 (02-12-2026): **`get_color_variants` (جديد)** + `scope` في `bulk_adjust` — تاب «جرد لون كامل» في الهب v1.85.0 (`audit.min` → `6.4.0`). التفاصيل في قسم «جرد لون كامل» فوق.
 اتغيّر في Worker v6.3.0 (29-11-2026): **`get_audit_shelf` (جديد)** — مسح واحد لـ`status:open fulfillment_status:unfulfilled` (≈ ٣٩٠ أوردر ≈ ٨ صفحات؛ من غير `status:open` ١٢٬٠٠٠ ملغي) بيرجّع المغلَّف/غير المغلَّف لكل variant؛ الواجهة (هب v1.83.0) بتنزّل صنف P1/P2 لو `packed ≥ committed` لشريحة «🔒 محجوز ومغلَّف بالكامل». `getShelfBreakdown` بقى فوق `scanShelfOrders` (منطق التغليف مرة واحدة). سقف `SHELF_SWEEP_MAX_PAGES = 40` → `truncated`. `fulfillment_status:unfulfilled` بيشمل الـpartial (مقيس). `min` ما اتغيّرش. ⚠️ سكيما الأدمن 2026-10 بتعتبر `LineItem.fulfillableQuantity` deprecated — الـ Worker على `2026-01` ولسه شغّال، بس لازم يتراجع قبل ترقية النسخة.

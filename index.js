@@ -1,10 +1,17 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.6.0
+// inventory-audit-updater-worker — EcomModa v6.7.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+//
+// v6.7.0 — تخفيف الحمل على الـ Custom App المشترك (تحسينات استعلامات — قرار أحمد 05-12-2026):
+//   ① كاش توكن OAuth ١٠ دقايق في ذاكرة الـ isolate + إعادة محاولة على فشل OAuth العابر (يتمسح عند 401).
+//   ② `queryCost` ({calls, requested, actual}) في ردود get_audit_priorities / get_audit_shelf / get_bulk_index — للقياس بس.
+//   ③ كاش ٥ دقايق لنتيجة get_audit_priorities في ذاكرة الـ isolate (`refresh=1` يتخطاه، والكتابة بتمسحه) + `cached`/`cachedAt`.
+//      ⚠️ best-effort: ذاكرة isolate مش KV — مفيش Cache API على workers.dev. الـ isolate الجديد بيجيب من شوبيفاي عادي.
+//   `MIN_WORKER_VERSION`/`audit.min` ما اتغيّروا (حقول جديدة بس).
 //
 // CHANGELOG v6.6.0 (03-12-2026) — تاب «أولويات المنتجات» + سقوف + توحيد كمية S2
 //   🟢 `get_audit_priorities` بيرجّع `productStatus` لكل صف (ACTIVE/DRAFT/ARCHIVED — كان موجود في الاستعلام ومش راجع) و`elapsedMs`.
@@ -169,7 +176,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.6.0';
+const WORKER_VERSION = '6.7.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -600,7 +607,28 @@ function logParamsFrom(url, tool) {
 // §SHOPIFY
 // ══════════════════════════════════════════════════════════════
 
+// كاش قصير للتوكن في ذاكرة الـ isolate — بدل نداء OAuth لكل طلب (الجرد الجماعي بيبعت مقارنات كتير ورا بعض).
+// التوكن بيعيش ٢٤ ساعة عند شوبيفاي، والكاش ١٠ دقايق بس. بيتمسح لو شوبيفاي رجّعت 401 (شوف shopifyGQL).
+const TOKEN_TTL_MS = 10 * 60 * 1000;
+let _tokenCache = null;   // { token, at }
 async function getAccessToken(env) {
+  if (_tokenCache && Date.now() - _tokenCache.at < TOKEN_TTL_MS) return _tokenCache.token;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const token = await fetchAccessToken(env);
+      _tokenCache = { token, at: Date.now() };
+      return token;
+    } catch (e) {
+      lastErr = e;
+      // أخطاء الإعداد (أسرار/دومين غلط) مفيش فايدة من إعادتها — بس الشبكة و٥xx/٤٢٩
+      if (!/شبكة|HTTP (429|5\d\d)/.test(String(e.message))) break;
+      if (attempt < 3) await sleep(500 * attempt);
+    }
+  }
+  throw lastErr;
+}
+async function fetchAccessToken(env) {
   assertEnv(env, ['SHOP_DOMAIN', 'CLIENT_ID', 'CLIENT_SECRET']);
   let res;
   try {
@@ -628,9 +656,20 @@ async function getAccessToken(env) {
 // ─── §SHOPIFY::shopifyGQL — النسخة الكاملة (Step 5A ①) ──────────
 // بترمي على: فشل شبكة · HTTP status · رد مش JSON · data.errors · data فاضية.
 // + إعادة محاولة على THROTTLED. ⛔ `return res.json()` عطل مش اختصار.
+// كاش نتيجة get_audit_priorities (ذاكرة الـ isolate — best-effort). بيتمسح بأي كتابة جرد/تعديل في نفس الـ isolate.
+const PRIO_CACHE_TTL_MS = 5 * 60 * 1000;
+let _prioCache = null;   // { at, body }
 let lastThrottleStatus = null;   // بيتعرض في ?action=diag
 
-async function shopifyGQL(env, token, query, variables = {}, label = 'shopifyGQL') {
+// ملخّص تكلفة الاستعلامات لرد الـ endpoint — للقياس بس (الواجهة مش معتمدة عليه)
+function queryCostSummary(costLog) {
+  const sum = k => costLog.reduce((t, c) => t + (c[k] || 0), 0);
+  const maxReq = costLog.reduce((m, c) => Math.max(m, c.requested || 0), 0);
+  return { calls: costLog.length, requestedTotal: sum('requested'), actualTotal: sum('actual'),
+           maxRequestedPerCall: maxReq, throttle: lastThrottleStatus };
+}
+
+async function shopifyGQL(env, token, query, variables = {}, label = 'shopifyGQL', costLog = null) {
   const RETRY_DELAYS = [600, 1400, 2600];
   let attempt = 0;
 
@@ -652,6 +691,7 @@ async function shopifyGQL(env, token, query, variables = {}, label = 'shopifyGQL
     const text = await res.text();
 
     if (!res.ok) {
+      if (res.status === 401) _tokenCache = null;   // التوكن اتبطل — الطلب الجاي ياخد توكن جديد
       // 429 = تجاوز حد المعدّل على مستوى HTTP — يستاهل إعادة محاولة
       if (res.status === 429 && attempt < RETRY_DELAYS.length) {
         await sleep(RETRY_DELAYS[attempt++]);
@@ -666,6 +706,10 @@ async function shopifyGQL(env, token, query, variables = {}, label = 'shopifyGQL
 
     if (data?.extensions?.cost?.throttleStatus) {
       lastThrottleStatus = data.extensions.cost.throttleStatus;
+    }
+    if (costLog && data?.extensions?.cost) {
+      const c = data.extensions.cost;
+      costLog.push({ op: label, requested: c.requestedQueryCost ?? null, actual: c.actualQueryCost ?? null });
     }
 
     // data.errors ممكن تكون مصفوفة (أخطاء GraphQL) أو **نص** (401 مثلاً)
@@ -777,7 +821,7 @@ async function lookupBarcode(env, token, barcode) {
 // يستثني: بدون SKU · Inventory not tracked · موقوف (custom.suspended) (مش بيبص على حالة المنتج)
 // v5.0.0: سقف صفحات + truncated — السحب المفتوح كان ممكن يرجّع قايمة ناقصة
 //         (أو يستهلك وقت الطلب كله) من غير أي إشارة.
-async function getAllVariantsForAudit(env, token) {
+async function getAllVariantsForAudit(env, token, costLog = null) {
   const allVariants = [];
   let cursor  = null;
   let hasNext = true;
@@ -817,7 +861,7 @@ async function getAllVariantsForAudit(env, token) {
     `;
 
     const data = await shopifyGQL(
-      env, token, gql, { cursor, n: VARIANTS_PER_PAGE, loc: locationGid }, 'getAllVariantsForAudit'
+      env, token, gql, { cursor, n: VARIANTS_PER_PAGE, loc: locationGid }, 'getAllVariantsForAudit', costLog
     );
 
     const { nodes, pageInfo } = data.data.productVariants;
@@ -1219,7 +1263,7 @@ const BULK_ADJUST_REASON = 'cycle_count_available';
 //    باركود واحد على أكتر من متغيّر (مقاسين بنفس الباركود مثلاً). من غيره
 //    المسحة كانت هتتحسب على **أول** متغيّر لاقيناه، فالجرد يطلع مظبوط على
 //    الغلط والرصيد يتعدّل على متغيّر تاني خالص.
-async function getBulkIndex(env, token) {
+async function getBulkIndex(env, token, costLog = null) {
   // 🔴 الأرقام لازم تبقى بتاعة **الموقع اللي هنكتب عليه**، مش أول موقع في القايمة.
   //    `list_skus`/`lookup_barcode` لسه بيستخدموا `inventoryLevels(first: 1)` — وده مقبول في متجر بموقع
   //    واحد، لكن في الجرد الجماعي معناه مئات التعديلات محسوبة على أرقام موقع تاني.
@@ -1265,7 +1309,7 @@ async function getBulkIndex(env, token) {
     `;
 
     const data = await shopifyGQL(
-      env, token, gql, { cursor, n: VARIANTS_PER_PAGE, loc: locationGid }, 'getBulkIndex'
+      env, token, gql, { cursor, n: VARIANTS_PER_PAGE, loc: locationGid }, 'getBulkIndex', costLog
     );
 
     const { nodes, pageInfo } = data.data.productVariants;
@@ -1438,7 +1482,7 @@ async function getShelfBreakdown(env, token, productId) {
 
 // 🔴 المسح الواحد اللي المسارين بيعدّوا منه (منتج واحد / كل الأوردرات المفتوحة) — منطق التغليف هنا **مرة واحدة**.
 //    `maxPages` اختياري: من غيره السحب مفتوح (سلوك مسار المنتج القديم)؛ ومعاه بيرجع `truncated`.
-async function scanShelfOrders(env, token, { q, label, maxPages = Infinity, pageSize = 50 }) {
+async function scanShelfOrders(env, token, { q, label, maxPages = Infinity, pageSize = 50, costLog = null }) {
   const perVariant = new Map();   // variantId → { packed, unpacked, orders }
   let cursor  = null;
   let hasNext = true;
@@ -1490,7 +1534,7 @@ async function scanShelfOrders(env, token, { q, label, maxPages = Infinity, page
       }
     `;
 
-    const data = await shopifyGQL(env, token, gql, { q, after: cursor, n: pageSize }, label);
+    const data = await shopifyGQL(env, token, gql, { q, after: cursor, n: pageSize }, label, costLog);
     const { nodes, pageInfo } = data.data.orders;
     pages++;
     scannedOrders += nodes.length;
@@ -1894,12 +1938,24 @@ export default {
 
       if (action === 'get_audit_priorities') {
         const t0 = Date.now();
-        const { variants, truncated, scanned, pages, skippedNoLevel } = await getAllVariantsForAudit(env, token);
-        return json({
+        const refresh = url.searchParams.get('refresh') === '1';
+        const now = Date.now();
+        // كاش ٥ دقايق (ذاكرة الـ isolate). `refresh=1` بيتخطاه ويكتب النتيجة الجديدة. مش بنكاشّ المقطوع (truncated).
+        if (!refresh && _prioCache && now - _prioCache.at < PRIO_CACHE_TTL_MS) {
+          return json({ ..._prioCache.body, cached: true, cachedAt: new Date(_prioCache.at).toISOString(),
+                        elapsedMs: Date.now() - t0 }, 200, request);
+        }
+        const costLog = [];
+        const { variants, truncated, scanned, pages, skippedNoLevel } = await getAllVariantsForAudit(env, token, costLog);
+        const body = {
           ok: true, variants, count: variants.length,
-          truncated, scanned, pages, skippedNoLevel, elapsedMs: Date.now() - t0,
+          truncated, scanned, pages, skippedNoLevel,
           cap: MAX_VARIANT_PAGES * VARIANTS_PER_PAGE,
-        }, 200, request);
+        };
+        const at = Date.now();
+        if (!truncated) _prioCache = { at, body };
+        return json({ ...body, cached: false, cachedAt: new Date(at).toISOString(),
+                      elapsedMs: Date.now() - t0, queryCost: queryCostSummary(costLog) }, 200, request);
       }
 
       // ── أولويات المقاسات والمنتجات: المغلَّف/غير المغلَّف لكل variant — مسح واحد لكل الأوردرات المفتوحة ──
@@ -1908,17 +1964,20 @@ export default {
       // الواجهة بتنزّل الصنف لو packed ≥ committed بس.
       if (action === 'get_audit_shelf') {
         const t0 = Date.now();
+        const costLog = [];
         const { map, truncated, pages, scannedOrders } = await scanShelfOrders(env, token, {
           q: 'fulfillment_status:unfulfilled -status:cancelled',
           label: 'getAuditShelf',
           maxPages: SHELF_SWEEP_MAX_PAGES,
           pageSize: SHELF_SWEEP_PAGE,
+          costLog,
         });
         const shelf = {};
         for (const [vid, rec] of map) shelf[vid] = rec;
         return json({
           ok: true, at: new Date().toISOString(), shelf,
           variants: map.size, truncated, pages, scannedOrders, elapsedMs: Date.now() - t0,
+          queryCost: queryCostSummary(costLog),
           cap: SHELF_SWEEP_MAX_PAGES * SHELF_SWEEP_PAGE,
         }, 200, request);
       }
@@ -1947,11 +2006,13 @@ export default {
       //   ③ bulk_adjust     — الكتابة الجماعية (POST)
 
       if (action === 'get_bulk_index') {
-        const { variants, truncated, scanned, pages, skippedNoLevel, dupBarcodes } = await getBulkIndex(env, token);
+        const bulkCostLog = [];
+        const { variants, truncated, scanned, pages, skippedNoLevel, dupBarcodes } = await getBulkIndex(env, token, bulkCostLog);
         return json({
           ok: true, variants, count: variants.length,
           truncated, scanned, pages, skippedNoLevel,
           cap: MAX_VARIANT_PAGES * VARIANTS_PER_PAGE,
+          queryCost: queryCostSummary(bulkCostLog),
           dupBarcodes,
           // مصدر واحد للسقوف — الواجهة بتقراها ومابتكتبش أرقامها عندها (⑪)
           chunkHint:        BULK_CHUNK,
@@ -2065,6 +2126,7 @@ export default {
       //    «الأداة حاولت ولا لأ؟» تبقى صريحة: لأ، ولا صنف واحد.
       //    (عشان كده مفيش `rejected` هنا — مفيش مسار بيوقف بعد ما الدفعة تبدأ.)
       if (action === 'bulk_adjust') {
+        _prioCache = null;   // أي كتابة بتبوّظ لقطة الأولويات في الـ isolate ده
         if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
         const body = await request.json().catch(() => ({}));
 
@@ -2244,6 +2306,7 @@ export default {
       //    لشوبيفاي واترفض — فبيتسجّل في D1 برضه بـ extra.result='error'.
 
       if (action === 'adjust_inventory') {
+        _prioCache = null;   // أي كتابة بتبوّظ لقطة الأولويات في الـ isolate ده
         if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
         const body = await request.json().catch(() => ({}));
 
@@ -2324,6 +2387,7 @@ export default {
       }
 
       if (action === 'archive_product') {
+        _prioCache = null;   // أي كتابة بتبوّظ لقطة الأولويات في الـ isolate ده
         if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
         const body = await request.json().catch(() => ({}));
         const employee = body.employee || '';
@@ -2358,6 +2422,7 @@ export default {
       }
 
       if (action === 'set_audit_date') {
+        _prioCache = null;   // أي كتابة بتبوّظ لقطة الأولويات في الـ isolate ده
         if (request.method !== 'POST') return json({ error: 'POST required' }, 405, request);
         const body = await request.json().catch(() => ({}));
 
