@@ -8,7 +8,7 @@
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.4.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.6.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -31,8 +31,8 @@
 | `lookup_barcode` | بحث بالباركود (سكانر) |
 | `get_details` | الأوردرات الغير مجهّزة لصنف — بيرجّع `orderId` الرقمي كمان |
 | `get_audit_date` | آخر تاريخ/موظف/ملاحظات جرد لصنف |
-| `get_audit_priorities` | قايمة أولويات الجرد + `truncated` لو عدّى السقف |
-| `get_audit_shelf` | **أولويات** — `packed`/`unpacked`/`orders` لكل variant من مسح واحد للأوردرات المفتوحة غير المجهّزة (`status:open`) + `truncated`/`cap` (من v6.3.0) |
+| `get_audit_priorities` | قايمة «أولويات المقاسات» و«أولويات المنتجات» (نفس البيانات) + `productStatus` لكل صف + `truncated`/`cap`/`elapsedMs` (من v6.6.0) |
+| `get_audit_shelf` | **أولويات** — `packed`/`unpacked`/`orders` لكل variant من مسح واحد للأوردرات غير المجهّزة وغير الملغية (`fulfillment_status:unfulfilled -status:cancelled` — من v6.6.0) + `truncated`/`cap` (من v6.3.0) |
 | `get_color_variants` | **جرد لون كامل** — كل أصناف كود واحد (`?code=CO1` · بادئة `sku:CODE*`) بأرقام `LOCATION_ID` + `last_stock_audit_date/_employee` + باركود + صورة + حالة المنتج + `truncated`/`cap` (من v6.4.0) |
 | `get_bulk_index` | **جماعي** — باركودات كل المتغيّرات الصالحة للجرد (بدون SKU · not tracked · **موقوف (`custom.suspended=true` على المنتج/المقاس) مستثنى من كل مسارات الأداة** من v6.2.1 — **حالة المنتج مش معيار** من v6.1.2) + أرصدة **مبدئية** + `dupBarcodes`  + `truncated` + السقوف |
 | `bulk_compare` | **جماعي** — الأرصدة الحيّة **والمغلَّف** في نداء واحد ولحظة واحدة (POST) + `at` |
@@ -318,7 +318,7 @@ SELECT COUNT(*) FROM logs WHERE tool = 'inventory_audit' AND type = 'adjustment'
 - **السر الوحيد في `localStorage`:** `stockaudit_worker_secret`. والاستثناء الوحيد تفضيل واجهة مش هوية: `stockaudit_col_widths_log_v1` و`stockaudit_col_widths_bulk_v1` و`stockaudit_col_widths_priority_v1` (عرض الأعمدة — ارفع `_v1` لو الأعمدة اتغيّرت).
 - **جلسة الجرد الجماعي كلها في الذاكرة** — أي refresh بيضيّعها. ده مقصود
   (مفيش عدّ بيتخزّن في `localStorage`)، بس لازم الموظف يعرفه.
-- **الفهرس والمقارنة وأولويات الجرد (من v6.2.3) بياخدوا أرقامهم من `LOCATION_ID` صراحةً**
+- **الفهرس والمقارنة وأولويات المقاسات/المنتجات (من v6.2.3) بياخدوا أرقامهم من `LOCATION_ID` صراحةً**
   (`inventoryLevel(locationId:)`)، مش `inventoryLevels(first: 1)` زي باقي
   الأداة (`list_skus` · `lookup_barcode`). الفرق مالوش أثر في متجر بموقع واحد، لكن في الجماعي معناه مئات
   التعديلات محسوبة على أرقام موقع تاني.
@@ -360,17 +360,18 @@ git show 7f0cce9:index.html
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
 
 اتغيّر في v6.14.3: نافذة الباركودات المتكررة — شيل عمود المنتج وسطر «N أصناف»، أصناف الباركود جنب بعض في صف واحد والمقاس (آخر جزء من الـ SKU) بالأحمر.
+اتغيّر في Worker v6.6.0 (03-12-2026): **تاب «أولويات المنتجات»** (هب v1.96.0) + سقوف + توحيد الكمية. ① `get_audit_priorities` بيرجّع `productStatus` + `elapsedMs` (حقل جديد، مابيكسرش) — المؤرشف **ظاهر** والفلترة في الواجهة بقرار أحمد. ② `MAX_VARIANT_PAGES` ٤٠ → ١٠٠ (٢٥٬٠٠٠) و`SHELF_SWEEP_MAX_PAGES` ٤٠ → ١٠٠ (٥٬٠٠٠ أوردر) — حساب Cloudflare **Paid** (`ecommoda-constants` §2) فالـ٤٠ كان حارس متحفّظ؛ ⚠️ `MAX_VARIANT_PAGES` مشترك مع `get_bulk_index` (رده ≈ ٣ ميجا لكل ١٠ آلاف متغيّر). ③ مسح التغليف بـ`fulfillment_status:unfulfilled -status:cancelled` بدل `status:open` (٥٣٣ = ٥٣٣ يوم القياس؛ بيمسك استبدال مقفول فيه بديل لسه ما اتشحنش). ④ كمية S2 = `unfulfilledQuantity` (Rule 18) في `scanShelfOrders` **والتوأم `getUnfulfilledOrders`** مع بعض — `fulfillableQuantity` deprecated. `audit.min` ما اتغيّرش (`6.4.0`).
 اتغيّر في Worker v6.4.0 (02-12-2026): **`get_color_variants` (جديد)** + `scope` في `bulk_adjust` — تاب «جرد لون كامل» في الهب v1.85.0 (`audit.min` → `6.4.0`). التفاصيل في قسم «جرد لون كامل» فوق.
 اتغيّر في Worker v6.3.0 (29-11-2026): **`get_audit_shelf` (جديد)** — مسح واحد لـ`status:open fulfillment_status:unfulfilled` (≈ ٣٩٠ أوردر ≈ ٨ صفحات؛ من غير `status:open` ١٢٬٠٠٠ ملغي) بيرجّع المغلَّف/غير المغلَّف لكل variant؛ الواجهة (هب v1.83.0) بتنزّل صنف P1/P2 لو `packed ≥ committed` لشريحة «🔒 محجوز ومغلَّف بالكامل». `getShelfBreakdown` بقى فوق `scanShelfOrders` (منطق التغليف مرة واحدة). سقف `SHELF_SWEEP_MAX_PAGES = 40` → `truncated`. `fulfillment_status:unfulfilled` بيشمل الـpartial (مقيس). `min` ما اتغيّرش. ⚠️ سكيما الأدمن 2026-10 بتعتبر `LineItem.fulfillableQuantity` deprecated — الـ Worker على `2026-01` ولسه شغّال، بس لازم يتراجع قبل ترقية النسخة.
 اتغيّر في Worker v6.2.7 (26-11-2026): **تحديد المرحلة S1/S2 بقى بـ`resolveOrderStage` = نسخة طبق الأصل من `analyzeStage` في `Orders-Packing-Checker` v2.8.0** (`S2_VALUES` من غير `Printed` + فحص return نشط) في `getUnfulfilledOrders` و`getShelfBreakdown` مع بعض. ⚠️ **بيغيّر «المتوقع على الرف»** لأوردر S2 حالته `Shipped` ولسه فيه return `OPEN` (كان بيتحسب S1). أي تعديل في المنطق ده يتعمل في الريبوهين (درس R1).
 اتغيّر في Worker v6.2.6 (26-11-2026): **`get_details` بيرجّع `courier` (المندوب — `custom.courier` خام) بدل `zone`** — حقل عرض بس.
 اتغيّر في Worker v6.2.5 (26-11-2026): **`get_details` بيرجّع لكل أوردر `s1Status` · `s2Status` · `zone` · `whereaboutsS1` · `whereaboutsS2`** (خام من شوبيفاي — حقول عرض بس، منطق التغليف والتوأم `getShelfBreakdown` ما اتلمسوش). الواجهة (هب v1.82.0) بتعرضهم في جدول الأوردرات غير المشحونة. `min` في الهب فضل `6.2.1` (على Worker أقدم الأعمدة بتبان «—»). ⚠️ لاحظ: `S2_VALUES` فيها `Printed` (مش قيمة صالحة) وناقصها `Shipped`/`In-Return`/`Returned` — **مفتوح لقرار أحمد** (بيحرّك حساب «على الرف»).
 اتغيّر في Worker v6.2.4 (25-11-2026): **`get_audit_priorities` بيرجّع `inventoryItemId` لكل صف** (حقل جديد) — الواجهة (هب v1.81.0) بتبني منه لينك «سجل حركة المخزون». `min` في الهب فضل `6.2.1` (الواجهة بتشتغل بدونه بالزرار القديم).
-اتغيّر في Worker v6.2.3 (24-11-2026): **أولويات الجرد على `LOCATION_ID` صراحةً** — `getAllVariantsForAudit` بقت بـ`inventoryLevel(locationId:)` بدل `inventoryLevels(first: 1)`؛ المتغيّر غير المخزّن في الموقع بيتخطّى وبيتعدّ في `skippedNoLevel` (حقل جديد في رد `get_audit_priorities`). الحد الأدنى للواجهة (`min` في الهب) فضل `6.2.1` — مفيش اعتماد على الحقل.
+اتغيّر في Worker v6.2.3 (24-11-2026): **أولويات المقاسات على `LOCATION_ID` صراحةً** — `getAllVariantsForAudit` بقت بـ`inventoryLevel(locationId:)` بدل `inventoryLevels(first: 1)`؛ المتغيّر غير المخزّن في الموقع بيتخطّى وبيتعدّ في `skippedNoLevel` (حقل جديد في رد `get_audit_priorities`). الحد الأدنى للواجهة (`min` في الهب) فضل `6.2.1` — مفيش اعتماد على الحقل.
 اتغيّر في v6.14.2 (Worker v6.2.2): **تاج `Suspended` القديم اتشال** — الاستبعاد بميتافيلد `custom.suspended` بس؛ منتجات Archived اللي عليها التاج بترجع تدخل الأداة.
 اتغيّر في v6.14.1 (Worker v6.2.1): **الموقوف مش موجود في الأداة خالص** — `isSuspendedNode` في `index.js` (ميتافيلد `custom.suspended="true"` على المنتج أو المقاس؛ التاج القديم اتشال في v6.2.2) بتستبعده من `list_skus` · `lookup_barcode` · `get_audit_priorities` · `get_bulk_index`. مسارات الكتابة بالـ ID ما اتلمستش. ⚠️ نفس تحفّظ العلامة المخزّنة تحت.
 اتغيّر في v6.14.0 (Worker v6.2.0): **الباركودات المتكررة** — قاعدة «نفس الـ SKU بالظبط مش بيظهر» اتشالت (`bulkDupList` والمسح في الواجهة). بدلها: أي متغيّر **موقوف** (ميتافيلد `custom.suspended = "true"` على المنتج أو المقاس) بيتشال من `dupBarcodes` في الـ Worker، والمسح بيروح للصنف الشغّال لو الباقي واحد. ⚠️ العلامة نسخة مخزّنة مش مصدر حقيقة (`ecommoda-constants` §1) — الموقوف بعد 13-10-2026 غير معلّم لحد ما تتضبط علامته؛ مصدر الحقيقة `status:SUSPENDED` (مش متاح كفلتر على المتغيّر).
-اتغيّر في v6.13.0: تاب «الجرد» الرئيسي بقى فيه 3 مربعات (جرد فردي · أولويات الجرد · جرد جماعي) بدل 3 تابات منفصلة، وسجل العمليات تاب لوحده. `switchMainTab` بيقبل `hub|audit|priority|bulk|log` (الـ 3 أقسام لسه بنفس الـ ids).
+اتغيّر في v6.13.0: تاب «الجرد» الرئيسي بقى فيه 3 مربعات (جرد فردي · أولويات المقاسات · جرد جماعي) بدل 3 تابات منفصلة، وسجل العمليات تاب لوحده. `switchMainTab` بيقبل `hub|audit|priority|bulk|log` (الـ 3 أقسام لسه بنفس الـ ids).
 اتغيّر في v6.12.1: تابات «جرد فردي» (🏷️) و«جرد جماعي» (📚) — اسم وأيقونة بس.
 اتغيّر في v6.12.0: **(١)** حالة «مش متسكن» اتشالت — المقاس اللي ما اتمسحش بيتحسب عجز ومتحدّد تلقائيًا (`BULK_STATES.missing` اتشالت · `row.untouched` للملاحظة). **(٢)** بعد «نفّذ التعديلات» بنجاح كامل (من غير فشل/تحذير/`stale`/قطع شبكة) قسم ③ بيختفي والجلسة بتتصفّر تلقائيًا (`resetBulkSession(true)`)، ولو فيه مشكلة الجدول بيفضل للمراجعة. **(٣)** عمود «يدوي» في الجدول بقى عرض بس — الإضافة اليدوية من مربع الـ SKU بس.
 اتغيّر في v6.11.0: نافذة تأكيد الجرد الجماعي اتنظّمت (زرار التأكيد أخضر والإلغاء بإطار أحمر)، و«ابدأ/إيقاف المسح» بقوا «ابدأ/إيقاف الجرد»، واتشالت الـ placeholders ونص «مفيش مسحات لسه».

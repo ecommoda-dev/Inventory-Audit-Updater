@@ -1,10 +1,23 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.5.0
+// inventory-audit-updater-worker — EcomModa v6.6.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+//
+// CHANGELOG v6.6.0 (03-12-2026) — تاب «أولويات المنتجات» + سقوف + توحيد كمية S2
+//   🟢 `get_audit_priorities` بيرجّع `productStatus` لكل صف (ACTIVE/DRAFT/ARCHIVED — كان موجود في الاستعلام ومش راجع) و`elapsedMs`.
+//      الواجهة بتفلتر بيه وبتفضّل **المؤرشف ظاهر** (قرار أحمد: مفيش استبعاد، فلتر يدوي). حقل جديد مابيكسرش أي مستهلك.
+//   🟠 `MAX_VARIANT_PAGES` 40 → 100 (25,000 متغيّر) و`SHELF_SWEEP_MAX_PAGES` 40 → 100 (5,000 أوردر). حساب Cloudflare **Paid**
+//      (`ecommoda-constants` §2) فسقف الـ subrequests ١٠٬٠٠٠ — الـ٤٠ كان حارس متحفّظ مش حد منصة. الحارس `truncated` لسه شغّال.
+//      الحدود الحقيقية بعد الرفع: ذاكرة ١٢٨MB · CPU · تكلفة/throttle شوبيفاي — مش عدد النداءات. `elapsedMs` في الردّين للمتابعة.
+//   🟠 `get_audit_shelf`: `status:open fulfillment_status:unfulfilled` → `fulfillment_status:unfulfilled -status:cancelled`.
+//      قياس 03-12-2026: ٥٣٣ = ٥٣٣ (نفس العدد النهارده)، والمقفول غير الملغي صفر. بيمسك أوردر استبدال اتقفل وفيه بديل لسه ما اتشحنش
+//      (`status:open` كان هيفوّته). المقفول الملغي (~١٢٬٣١٢) لسه مستبعَد، والكود أصلًا بيتخطّى `cancelledAt`.
+//   🟠 كمية S2 بقت `unfulfilledQuantity` (Rule 18 في `ecommoda-order-lifecycle`) بدل `fulfillableQuantity` (deprecated) —
+//      في `scanShelfOrders` **والتوأم `getUnfulfilledOrders`** مع بعض. اتحقق على المتجر: الـ١٣ أوردر استبدال PARTIALLY_FULFILLED.
+//   `MIN_WORKER_VERSION`/`audit.min` ما اتغيّروا: على Worker أقدم التاب الجديد بيشتغل وفلتر الحالة بيقول «غير معروف».
 //
 // CHANGELOG v6.5.0 (02-12-2026) — `archive_product` (POST): أرشفة منتج لون من تاب «جرد لون كامل».
 //   🔴 الحارس في الـ Worker: بيقرا Available حيًّا من LOCATION_ID لكل المتغيّرات ويرفض (صفر كتابة) لو أي واحد ≠ 0.
@@ -156,7 +169,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.5.0';
+const WORKER_VERSION = '6.6.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -243,9 +256,9 @@ function resolveOrderStage(manualStatus, status2re, returnNodes) {
 //                              خفيف (variant + مستوى مخزون واحد) فالتكلفة بعيدة
 //                              عن سقف الـ 1000 نقطة؛ الحد الفعلي هو عدد الصفحات.
 const VARIANTS_PER_PAGE = 250;
-// حارس على السحب المفتوح: 40 صفحة × 250 = 10,000 variant. لو المتجر عدّاها،
+// حارس على السحب المفتوح: 100 صفحة × 250 = 25,000 variant (كان 40 = 10,000 — v6.6.0؛ المتجر ≈ 5,837 يوم 03-12-2026). لو المتجر عدّاها،
 // الرد بيرجع `truncated: true` — ممنوع نرجّع قايمة ناقصة في السكوت.
-const MAX_VARIANT_PAGES = 40;
+const MAX_VARIANT_PAGES = 100;
 
 // «جرد لون كامل» (`get_color_variants`): كود واحد = عشرات الأصناف عادةً (≈٣٣ لـ CO1 — ٧ ألوان × ٤–٥ مقاسات).
 // 3 صفحات × 250 = 750 صنف سقف حارس (≈ ٢٠× أكبر كود معروف)، ولو اتعدّى بيرجع `truncated: true` — ممنوع قايمة ناقصة في السكوت.
@@ -253,10 +266,11 @@ const COLOR_MAX_PAGES = 3;
 const COLOR_CODE_RE   = /^[A-Za-z0-9._-]{1,40}$/;   // الكود بيدخل في query البحث — مفيش اقتباس ولا `*` ولا `:` ولا مسافة
 const BULK_SCOPES     = new Set(['color']);            // قيم `scope` المسموحة في `bulk_adjust`
 
-// مسح الأوردرات المفتوحة لأولويات الجرد (`get_audit_shelf`): 50 أوردر/صفحة. الشغل الفعلي = عدد الأوردرات ÷ 50
-// (≈ 8 صفحات النهارده)، والسقف حارس: 40 صفحة + نداء OAuth تفضل تحت حد 50 subrequest في الـ invocation.
+// مسح الأوردرات المفتوحة لأولويات المقاسات والمنتجات (`get_audit_shelf`): 50 أوردر/صفحة. الشغل الفعلي = عدد الأوردرات ÷ 50
+// (≈ 11 صفحة النهارده)، والسقف حارس: 100 صفحة (5,000 أوردر). حساب Cloudflare Paid = 10,000 subrequest في الـ invocation
+// (`ecommoda-constants` §2) — الحد الحقيقي ذاكرة/CPU/throttle شوبيفاي مش عدد النداءات.
 const SHELF_SWEEP_PAGE     = 50;
-const SHELF_SWEEP_MAX_PAGES = 40;
+const SHELF_SWEEP_MAX_PAGES = 100;
 
 const LOG_EXPORT_MAX = 2000;   // سقف التصدير — بيرجع للواجهة كـ `cap`
 
@@ -838,6 +852,7 @@ async function getAllVariantsForAudit(env, token) {
         onHand:        getQty('on_hand'),
         lastAuditDate: v.last_audit_date?.value || null,
         inventoryItemId: v.inventoryItem.id,
+        productStatus: v.product.status || null,   // v6.6.0 — للفلتر في تاب «أولويات المنتجات»
       });
     }
 
@@ -879,7 +894,6 @@ async function getUnfulfilledOrders(env, token, variantId, productId) {
               nodes {
                 id sku title quantity currentQuantity
                 unfulfilledQuantity
-                fulfillableQuantity
                 variant { id sku selectedOptions { name value } }
               }
             }
@@ -932,9 +946,8 @@ async function getUnfulfilledOrders(env, token, variantId, productId) {
       const matchingItems = (order.lineItems?.nodes || []).filter(li => {
         if (li.variant?.id !== variantId) return false;
         if (returnedIds.has(li.id))       return false;
-        return orderStage === 'S2'
-          ? li.fulfillableQuantity > 0
-          : li.unfulfilledQuantity > 0;
+        // v6.6.0: `unfulfilledQuantity` للماكينتين (Rule 18) — `fulfillableQuantity` deprecated. توأم `scanShelfOrders`.
+        return li.unfulfilledQuantity > 0;
       });
 
       if (matchingItems.length > 0) {
@@ -960,9 +973,7 @@ async function getUnfulfilledOrders(env, token, variantId, productId) {
             sku:                 li.variant?.sku || li.sku,
             options:             li.variant?.selectedOptions || [],
             quantity:            li.quantity,
-            unfulfilledQuantity: orderStage === 'S2'
-              ? li.fulfillableQuantity
-              : li.unfulfilledQuantity,
+            unfulfilledQuantity: li.unfulfilledQuantity,
           })),
         });
       }
@@ -1457,7 +1468,6 @@ async function scanShelfOrders(env, token, { q, label, maxPages = Infinity, page
               nodes {
                 id
                 unfulfilledQuantity
-                fulfillableQuantity
                 variant { id }
               }
             }
@@ -1507,7 +1517,7 @@ async function scanShelfOrders(env, token, { q, label, maxPages = Infinity, page
         const vId = li.variant?.id;
         if (!vId)                   continue;
         if (returnedIds.has(li.id)) continue;
-        const qty = orderStage === 'S2' ? li.fulfillableQuantity : li.unfulfilledQuantity;
+        const qty = li.unfulfilledQuantity;   // v6.6.0 (Rule 18): الماكينتين — fulfillableQuantity deprecated. توأم getUnfulfilledOrders.
         if (!(qty > 0))             continue;
 
         bump(vId, packedBy ? 'packed' : 'unpacked', qty);
@@ -1883,20 +1893,23 @@ export default {
       // ─── §AUDIT — Priority Queue ──────────────────────────
 
       if (action === 'get_audit_priorities') {
+        const t0 = Date.now();
         const { variants, truncated, scanned, pages, skippedNoLevel } = await getAllVariantsForAudit(env, token);
         return json({
           ok: true, variants, count: variants.length,
-          truncated, scanned, pages, skippedNoLevel,
+          truncated, scanned, pages, skippedNoLevel, elapsedMs: Date.now() - t0,
           cap: MAX_VARIANT_PAGES * VARIANTS_PER_PAGE,
         }, 200, request);
       }
 
-      // ── أولويات الجرد: المغلَّف/غير المغلَّف لكل variant — مسح واحد لكل الأوردرات المفتوحة ──
-      // قراءة بحتة ومنفصلة عن get_audit_priorities (فشلها مايوقّفش القايمة). `status:open` إلزامية:
-      // من غيرها 12k أوردر ملغي بيدخلوا (قياس 29-11-2026). الواجهة بتنزّل الصنف لو packed ≥ committed بس.
+      // ── أولويات المقاسات والمنتجات: المغلَّف/غير المغلَّف لكل variant — مسح واحد لكل الأوردرات المفتوحة ──
+      // قراءة بحتة ومنفصلة عن get_audit_priorities (فشلها مايوقّفش القايمة). `-status:cancelled` إلزامية (v6.6.0 — كانت `status:open`):
+      // من غيرها ~12k أوردر ملغي بيدخلوا (قياس 29-11-2026)، و`status:open` كان بيفوّت أوردر استبدال مقفول فيه بديل لسه ما اتشحنش.
+      // الواجهة بتنزّل الصنف لو packed ≥ committed بس.
       if (action === 'get_audit_shelf') {
+        const t0 = Date.now();
         const { map, truncated, pages, scannedOrders } = await scanShelfOrders(env, token, {
-          q: 'status:open fulfillment_status:unfulfilled',
+          q: 'fulfillment_status:unfulfilled -status:cancelled',
           label: 'getAuditShelf',
           maxPages: SHELF_SWEEP_MAX_PAGES,
           pageSize: SHELF_SWEEP_PAGE,
@@ -1905,7 +1918,7 @@ export default {
         for (const [vid, rec] of map) shelf[vid] = rec;
         return json({
           ok: true, at: new Date().toISOString(), shelf,
-          variants: map.size, truncated, pages, scannedOrders,
+          variants: map.size, truncated, pages, scannedOrders, elapsedMs: Date.now() - t0,
           cap: SHELF_SWEEP_MAX_PAGES * SHELF_SWEEP_PAGE,
         }, 200, request);
       }
