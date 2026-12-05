@@ -1,10 +1,14 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.7.0
+// inventory-audit-updater-worker — EcomModa v6.8.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+//
+// v6.8.0 — صور المنتجات في «أولويات المنتجات» (قرار أحمد 05-12-2026):
+//   `get_audit_priorities` بيرجّع `productImages` = { [productId]: url } (مرة لكل منتج/لون — مش لكل variant) من
+//   `product.featuredImage`. حقل جديد بس — `MIN_WORKER_VERSION`/`audit.min` ما اتغيّروا (على Worker أقدم الواجهة بتعرض مربعات فاضية).
 //
 // v6.7.0 — تخفيف الحمل على الـ Custom App المشترك (تحسينات استعلامات — قرار أحمد 05-12-2026):
 //   ① كاش توكن OAuth ١٠ دقايق في ذاكرة الـ isolate + إعادة محاولة على فشل OAuth العابر (يتمسح عند 401).
@@ -176,7 +180,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.7.0';
+const WORKER_VERSION = '6.8.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -828,12 +832,13 @@ async function getAllVariantsForAudit(env, token, costLog = null) {
   let pages   = 0;
   let scanned = 0;
   let skippedNoLevel = 0;
+  const productImages = {};   // v6.8.0 — صورة لكل productId (مرة واحدة)
   // v6.2.3: الأرقام بتاعة الموقع اللي بنكتب عليه (LOCATION_ID) مش «أول موقع» — زي getBulkIndex
   const locationGid = requireLocationId(env);
 
   while (hasNext) {
     if (pages >= MAX_VARIANT_PAGES) {
-      return { variants: allVariants, truncated: true, scanned, pages, skippedNoLevel };
+      return { variants: allVariants, truncated: true, scanned, pages, skippedNoLevel, productImages };
     }
 
     const gql = `
@@ -843,7 +848,7 @@ async function getAllVariantsForAudit(env, token, costLog = null) {
             id
             sku
             suspended: metafield(namespace: "custom", key: "suspended") { value }
-            product { id status tags title suspended: metafield(namespace: "custom", key: "suspended") { value } }
+            product { id status tags title featuredImage { url } suspended: metafield(namespace: "custom", key: "suspended") { value } }
             last_audit_date: metafield(namespace: "custom", key: "last_stock_audit_date") { value }
             inventoryItem {
               id
@@ -886,6 +891,7 @@ async function getAllVariantsForAudit(env, token, costLog = null) {
         return found !== undefined ? found.quantity : null;
       };
 
+      if (v.product.featuredImage?.url && !productImages[v.product.id]) productImages[v.product.id] = v.product.featuredImage.url;
       allVariants.push({
         variantId:     v.id,
         productId:     v.product.id,
@@ -904,7 +910,7 @@ async function getAllVariantsForAudit(env, token, costLog = null) {
     cursor  = pageInfo.endCursor;
   }
 
-  return { variants: allVariants, truncated: false, scanned, pages, skippedNoLevel };
+  return { variants: allVariants, truncated: false, scanned, pages, skippedNoLevel, productImages };
 }
 
 // ── Get unfulfilled orders — v2.5.0 ──────────────────────────────────────────
@@ -1946,10 +1952,10 @@ export default {
                         elapsedMs: Date.now() - t0 }, 200, request);
         }
         const costLog = [];
-        const { variants, truncated, scanned, pages, skippedNoLevel } = await getAllVariantsForAudit(env, token, costLog);
+        const { variants, truncated, scanned, pages, skippedNoLevel, productImages } = await getAllVariantsForAudit(env, token, costLog);
         const body = {
           ok: true, variants, count: variants.length,
-          truncated, scanned, pages, skippedNoLevel,
+          truncated, scanned, pages, skippedNoLevel, productImages,
           cap: MAX_VARIANT_PAGES * VARIANTS_PER_PAGE,
         };
         const at = Date.now();
