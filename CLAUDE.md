@@ -440,7 +440,7 @@ git show 7f0cce9:index.html
 
 ### باقي المفتوح
 
-- ✅ **Build watch paths مضبوطة على `index.js` + `wrangler.toml` فقط** (قرار أحمد 10-12-2026 — كل الـ Workers). ⚠️ بناءات الفروع غير الإنتاج (Preview) على الأرجح مابتحترمهاش — راجع ملاحظة `Order-Item-Remover/CLAUDE.md`.
+- ✅ **Build watch paths مضبوطة على `index.js` + `wrangler.toml` فقط** (قرار أحمد 10-12-2026 — كل الـ Workers). ⚠️ بناءات الفروع غير الإنتاج (Preview) على الأرجح مابتحترمهاش — السبب اتأكّد 10-12-2026: تاب **Previews Base** عنده `*` و`wrangler preview` من غير `previews` block للـ D1 — راجع `Warehouse-Operations-Center/CLAUDE.md`.
 - **`ALLOWED_ORIGINS`** — بند التنظيف فوق لسه محتاج تأكيد أحمد.
 - **أي الملف كان فعليًا الأحدث قبل النقل** (`4.html` v4.0.1) اتفرض إنه هو
   المصدر الصحيح لـ `index.html`. `Index.html` (v3.1.0) كان أقدم وتحوّل لصفحة
