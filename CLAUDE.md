@@ -260,7 +260,7 @@ extra.stale   = true لو شوبيفاي رفضت لتغيّر الرصيد
 Bindings : DB → ecommoda-dev-logs
 Secrets  : WORKER_SECRET · CLIENT_ID · CLIENT_SECRET
 Vars     : SHOP_DOMAIN · LOCATION_ID   ← من [vars] في wrangler.toml
-Build watch paths : * (الافتراضي — لسه ما اتضيّقتش، §13-ب مفتوح)
+Build watch paths : index.js + wrangler.toml فقط (chips منفصلة) ← قرار أحمد 10-12-2026: مظبوطة كده على **كل** الـ Workers
 ```
 
 ## CORS
@@ -440,8 +440,7 @@ git show 7f0cce9:index.html
 
 ### باقي المفتوح
 
-- **Build watch paths لسه على `*` الافتراضي** — ممكن يتضيّق لاحقًا لـ
-  `index.js` + `wrangler.toml` زي §13-ب في playbook النقل، مش إلزامي دلوقتي.
+- ✅ **Build watch paths مضبوطة على `index.js` + `wrangler.toml` فقط** (قرار أحمد 10-12-2026 — كل الـ Workers). ⚠️ بناءات الفروع غير الإنتاج (Preview) على الأرجح مابتحترمهاش — السبب اتأكّد 10-12-2026: تاب **Previews Base** عنده `*` و`wrangler preview` من غير `previews` block للـ D1 — راجع `Warehouse-Operations-Center/CLAUDE.md`.
 - **`ALLOWED_ORIGINS`** — بند التنظيف فوق لسه محتاج تأكيد أحمد.
 - **أي الملف كان فعليًا الأحدث قبل النقل** (`4.html` v4.0.1) اتفرض إنه هو
   المصدر الصحيح لـ `index.html`. `Index.html` (v3.1.0) كان أقدم وتحوّل لصفحة
