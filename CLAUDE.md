@@ -8,7 +8,7 @@
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.11.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.12.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -273,6 +273,14 @@ extra.inProgress = true لو شوبيفاي ردّت IDEMPOTENCY_CONCURRENT_REQU
 🔴 **السقوف بترجع للواجهة من `get_bulk_index`** (`chunkHint`/`maxBatch`/`compareChunkHint`/…) —
 الواجهة مابتكتبش أرقامها عندها عشان مايبقاش فيه مصدرين بيتعتّقوا.
 
+### الباركود على 2026-10 (من Worker v6.12.0 — graphql-helper §1B-د)
+
+- القراءة بقت `barcodes(first: 20) { nodes { type value } }` (الـ `barcode` القديم deprecated = **أول** واحد بس، والترتيب مش مضمون).
+- الرد فيه `barcode` = أول قيمة (للعرض — الواجهة ما اتغيّرتش) + `barcodes` = كل القيم (`list_skus` · `lookup_barcode` · `get_bulk_index`).
+- `dupBarcodes` بيفهرس **كل** القيم (قرار أحمد) — باركود تاني على متغيّر يتكرر مع متغيّر تاني بيتكشف.
+- البحث بالسكانر (`barcode:${barcode}`) ما اتغيّرش. ⚠️ خريطة المسح في الواجهة (`byBarcode`) لسه على `barcode` (الأول) بس —
+  متغيّر عنده أكتر من باركود، مسح غير الأول في الجرد الجماعي بيطلع «مش في الفهرس» لحد ما الهب يقرا `barcodes`.
+
 ### توأم لازم يفضل متزامن
 
 `getShelfBreakdown` (§BULK) و`getUnfulfilledOrders` (الفردي) بيحسبوا **نفس**
@@ -381,14 +389,16 @@ git show 7f0cce9:index.html
 | ecommoda-worker-builder | v3.8.0 |
 | ecommoda-html-builder | v8.3.1 |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
-| shopify-graphql-helper | v3.4.0 (§1B-ب/ج — بنود 2026-10 فقط: `@idempotent` · `changeFromQuantity` · فلتر `unfulfilled` — باقي البنود ماتراجعتش) |
+| shopify-graphql-helper | v3.4.0 (§1B-ب/ج/د — بنود 2026-10 فقط: `@idempotent` · `changeFromQuantity` · فلتر `unfulfilled` · `barcodes` — باقي البنود ماتراجعتش) |
 
-آخر مطابقة: 27-12-2026 · `index.js` v6.11.0 (Shopify Admin API `2026-10`) · `index.html` v6.14.3 (تاريخي — الواجهة اتحذفت من الريبو ده)
+آخر مطابقة: 27-12-2026 · `index.js` v6.12.0 (Shopify Admin API `2026-10`) · `index.html` v6.14.3 (تاريخي — الواجهة اتحذفت من الريبو ده)
 🔴 معلّقة: — لا شيء
 
 ## مسائل مفتوحة
 
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
+
+اتغيّر في Worker v6.12.0 (27-12-2026): `barcode` (deprecated) → `barcodes(first: 20)` في list_skus · lookup_barcode · get_bulk_index · get_color_variants — الرد فيه `barcode` = أول قيمة + `barcodes` = كل القيم، و`dupBarcodes` بيفهرس كل القيم. **بعد** الـ bump عن قصد: `ProductVariant.barcodes` موثّق على 2026-10 ومفيش دليل إنه موجود على 2026-01. `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش حي — بعد الـ Promote: باركود مكرر بين متغيّرين بيظهر في النافذة · مسح بالسكانر لسه بيلاقي الصنف.
 
 اتغيّر في Worker v6.11.0 (27-12-2026): **Shopify Admin API `2026-01` → `2026-10`** (URL الـ GraphQL بس). الإصلاحات اللي الترقية محتاجاها نزلت قبلها في v6.10.0 (سطر تحت). `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش على شوبيفاي حقيقي — الاختبار الحي المطلوب في سطر v6.10.0 يتعاد بعد الـ Promote على 2026-10. 🟡 `ProductVariant.barcode` (deprecated على 2026-10 — بيرجّع أول باركود بس) لسه مستخدم في v6.11.0؛ الانتقال لـ `barcodes` في commit منفصل بعد الـ bump (v6.12.0).
 

@@ -1,15 +1,23 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.11.0
+// inventory-audit-updater-worker — EcomModa v6.12.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v6.5.0 (§1 API Version فقط) · shopify-graphql-helper v3.4.0 (§1B 2026-10 فقط) — 27-12-2026
 //
+// v6.12.0 — `ProductVariant.barcode` (deprecated) → `barcodes` — بعد الـ bump لـ 2026-10 عن قصد: الحقل موثّق على 2026-10
+//   ومفيش دليل إنه موجود على 2026-01، فمايتشحنش مع إصلاحات v6.10.0.
+//   🟠 الباركود (graphql-helper §1B-د — بقرار أحمد): `barcode` (deprecated = أول واحد بس) →
+//      `barcodes(first: 20) { nodes { type value } }` في list_skus · lookup_barcode · get_bulk_index · get_color_variants.
+//      الرد فيه `barcode` = أول قيمة (العرض — الواجهة ما اتغيّرتش) + `barcodes` = كل القيم. `dupBarcodes` بيفهرس **كل** القيم.
+//      البحث `barcode:${barcode}` ما اتغيّرش (بيلاقي المتغيّر بأي باركود منهم).
+//   `audit.min` ما اتغيّرش — نفس شكل الطلب والرد (حقل `barcodes` جديد بس).
+//
 // v6.11.0 — Shopify Admin API 2026-01 → 2026-10 (رقم الإصدار في URL الـ GraphQL بس — `shopifyGQL`).
 //   الإصلاحات اللي الترقية محتاجاها نزلت في v6.10.0 (تتجرّب على 2026-01 قبل الـ bump). `audit.min` ما اتغيّرش.
 //   🟡 `orderUpdate` بـ `shippingAddress` بيعيد حساب الضرايب على 2026-10 — الأداة مابتناديهوش (صفر أثر).
-//   🟡 `ProductVariant.barcode` deprecated على 2026-10 (أول باركود بس) — لسه مستخدم هنا؛ الانتقال لـ `barcodes` في v6.12.0.
+//   🟡 `ProductVariant.barcode` deprecated على 2026-10 (أول باركود بس) — كان لسه مستخدم في v6.11.0؛ اتنقل لـ `barcodes` في v6.12.0.
 //
 // v6.10.0 — تجهيز Shopify Admin API 2026-10 (graphql-helper §1B-ب — قرار أحمد 19-11-2026). الـ directive مقبول على 2026-01:
 //   🔴 الجرد الفردي (`adjust_inventory`) اتحوّل من `inventoryAdjustQuantities` (delta نسبي) لـ `inventorySetQuantities`
@@ -212,7 +220,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.11.0';
+const WORKER_VERSION = '6.12.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -786,7 +794,8 @@ async function listSkus(env, token, search = '') {
     query($q: String) {
       productVariants(first: 100, query: $q, sortKey: SKU) {
         nodes {
-          id sku barcode displayName
+          id sku displayName
+          barcodes(first: 20) { nodes { type value } }
           suspended: metafield(namespace: "custom", key: "suspended") { value }
           selectedOptions { name value }
           product {
@@ -812,7 +821,7 @@ async function listSkus(env, token, search = '') {
   const data = await shopifyGQL(env, token, gql, { q: queryStr || null }, 'listSkus');
 
   // v6.2.1: الموقوف (منتج أو مقاس) مش موجود بالنسبة للأداة
-  return data.data.productVariants.nodes.filter(v => !isSuspendedNode(v));
+  return data.data.productVariants.nodes.filter(v => !isSuspendedNode(v)).map(withBarcodeCompat);
 }
 
 // ── Lookup by barcode ─────────────────────────────────────────────────────────
@@ -821,7 +830,8 @@ async function lookupBarcode(env, token, barcode) {
     query($q: String!) {
       productVariants(first: 1, query: $q) {
         nodes {
-          id sku barcode displayName
+          id sku displayName
+          barcodes(first: 20) { nodes { type value } }
           suspended: metafield(namespace: "custom", key: "suspended") { value }
           selectedOptions { name value }
           product {
@@ -849,7 +859,7 @@ async function lookupBarcode(env, token, barcode) {
   const variant = nodes[0];
   // v6.2.1: الموقوف مش موجود حتى لو الباركود اتمسح
   if (isSuspendedNode(variant)) return null;
-  return variant;
+  return withBarcodeCompat(variant);
 }
 
 // ── Get all variants for Priority Audit Queue ────────────────────────────────
@@ -1349,7 +1359,7 @@ async function getBulkIndex(env, token, costLog = null) {
           nodes {
             id
             sku
-            barcode
+            barcodes(first: 20) { nodes { type value } }
             title
             suspended: metafield(namespace: "custom", key: "suspended") { value }
             product { id status tags title vendor suspended: metafield(namespace: "custom", key: "suspended") { value } }
@@ -1398,7 +1408,8 @@ async function getBulkIndex(env, token, costLog = null) {
         productId:       v.product.id,
         inventoryItemId: v.inventoryItem.id,
         sku:             v.sku.trim(),
-        barcode:         (v.barcode || '').trim() || null,
+        barcode:         barcodeValues(v)[0] || null,   // v6.12.0 — العرض بأول قيمة (الترتيب مش مضمون)
+        barcodes:        barcodeValues(v),              // v6.12.0 — كل القيم (كشف التكرار بيفهرسها كلها)
         variantTitle:    v.title || '',
         productTitle:    v.product.title || '',
         vendor:          v.product.vendor || '',
@@ -1426,14 +1437,38 @@ function isSuspendedNode(v) {
       || v.product?.suspended?.value === 'true';
 }
 
+// ─── الباركود على 2026-10 (graphql-helper §1B-د — قرار أحمد 19-11-2026) ───
+// `ProductVariant.barcode` deprecated (= أول عنصر بس) → `barcodes(first: 20) { nodes { type value } }`.
+// المتغيّر ممكن يبقى له لحد ٢٠ باركود، و**الترتيب مش ترتيب الإدخال ومش مضمون**.
+//   · العرض → أول قيمة (`barcode` في الرد زي ما هو — الواجهة مااتغيّرتش).
+//   · كشف التكرار → **كل القيم** (`collectDupBarcodes`).
+//   · البحث بالسكانر → فلتر `barcode:` (بيلاقي أي قيمة منهم) — ما اتغيّرش.
+function barcodeValues(v) {
+  const out = [];
+  for (const b of (v?.barcodes?.nodes || [])) {
+    const val = String(b?.value || '').trim();
+    if (val && !out.includes(val)) out.push(val);
+  }
+  return out;
+}
+
+// الرد الخام (`list_skus`/`lookup_barcode`) بيفضل بنفس الشكل للواجهة: `barcode` = أول قيمة، و`barcodes` = كل القيم.
+function withBarcodeCompat(v) {
+  const all = barcodeValues(v);
+  return { ...v, barcode: all[0] || null, barcodes: all };
+}
+
 // باركود بيتكرر على أكتر من متغيّر → اسمه + الـ SKUs بتاعته، عشان الواجهة
 // تعرض للموظف الاختيارين بدل ما تخمّن.
+// v6.12.0: بيفهرس **كل** باركودات المتغيّر (`barcodes`) مش الأول بس — التكرار بين متغيّرين مختلفين يفضل مكشوف.
 function collectDupBarcodes(variants) {
   const seen = new Map();
   for (const v of variants) {
-    if (!v.barcode) continue;
-    if (!seen.has(v.barcode)) seen.set(v.barcode, []);
-    seen.get(v.barcode).push({ variantId: v.variantId, sku: v.sku, productTitle: v.productTitle });
+    const values = Array.isArray(v.barcodes) ? v.barcodes : (v.barcode ? [v.barcode] : []);
+    for (const bc of values) {
+      if (!seen.has(bc)) seen.set(bc, []);
+      seen.get(bc).push({ variantId: v.variantId, sku: v.sku, productTitle: v.productTitle });
+    }
   }
   const dups = {};
   for (const [bc, list] of seen) if (list.length > 1) dups[bc] = list;
@@ -1458,7 +1493,8 @@ async function getColorVariants(env, token, code) {
       query ColorVariants($cursor: String, $n: Int!, $q: String!, $loc: ID!) {
         productVariants(first: $n, after: $cursor, query: $q) {
           nodes {
-            id sku barcode title
+            id sku title
+            barcodes(first: 20) { nodes { type value } }
             suspended: metafield(namespace: "custom", key: "suspended") { value }
             product {
               id status title vendor
@@ -1501,7 +1537,7 @@ async function getColorVariants(env, token, code) {
         productId:         v.product.id,
         inventoryItemId:   v.inventoryItem.id,
         sku,
-        barcode:           (v.barcode || '').trim() || null,
+        barcode:           barcodeValues(v)[0] || null,   // v6.12.0 — أول قيمة من `barcodes`
         variantTitle:      v.title || '',
         productTitle:      v.product.title || '',
         productStatus:     v.product.status || null,
