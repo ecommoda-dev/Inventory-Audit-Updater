@@ -8,7 +8,7 @@
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.7.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.9.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -358,6 +358,8 @@ git show 7f0cce9:index.html
 ## مسائل مفتوحة
 
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
+
+اتغيّر في Worker v6.9.0 (27-12-2026 — هب v1.118.0): `archive_product` بيرفض كمان لو `committed ≠ 0` · بيقبل `scope: 'bulk'` في `extra.scope` (الأرشفة من الجرد الجماعي). `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش على شوبيفاي حقيقي لحد Promote.
 
 اتغيّر في v6.14.3: نافذة الباركودات المتكررة — شيل عمود المنتج وسطر «N أصناف»، أصناف الباركود جنب بعض في صف واحد والمقاس (آخر جزء من الـ SKU) بالأحمر.
 اتغيّر في Worker v6.7.0 (05-12-2026): **تخفيف حمل الـ Custom App** — كاش توكن OAuth ١٠ دقايق + retry · `queryCost` ({calls, requestedTotal, actualTotal, maxRequestedPerCall, throttle}) في `get_audit_priorities`/`get_audit_shelf`/`get_bulk_index` (قياس بس) · **كاش ٥ دقايق لـ `get_audit_priorities`** في ذاكرة الـ isolate (`?refresh=1` يتخطّاه، والكتابة بتمسحه، والمقطوع مابيتكاشّش) + `cached`/`cachedAt`. ⚠️ best-effort (مفيش Cache API على workers.dev). `audit.min` ما اتغيّرش.
