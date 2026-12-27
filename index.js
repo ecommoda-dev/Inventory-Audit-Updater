@@ -1,10 +1,32 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.9.0
+// inventory-audit-updater-worker — EcomModa v6.10.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+//
+// v6.10.0 — تجهيز Shopify Admin API 2026-10 (graphql-helper §1B-ب — قرار أحمد 19-11-2026). الـ directive مقبول على 2026-01:
+//   🔴 الجرد الفردي (`adjust_inventory`) اتحوّل من `inventoryAdjustQuantities` (delta نسبي) لـ `inventorySetQuantities`
+//      (target = available + delta) — مسار كتابة واحد للأداة. `shelfBefore` = رصيد الرف (available + غير المغلَّف) مش
+//      available على شوبيفاي → الـ Worker بيقرا available على LOCATION_ID بنفسه قبل الكتابة (`readAvailableAtLocation`)
+//      وبيبعته `changeFromQuantity`. السبب في شوبيفاي لسه `correction`.
+//   🟠 استثناء واحد (مراجعة 27-12-2026 — قرار تقديري لمراجعة أحمد، بيعدّل قرار 19-11 «مفيش inventoryAdjustQuantities»):
+//      **target < 0** (فردي أو جماعي) → `inventoryAdjustQuantities` بـ `delta = target − available` + `changeFromQuantity`
+//      + `@idempotent` — لأن `inventorySetQuantities` عندها `INVALID_QUANTITY_NEGATIVE` والفردي القديم كان بيسمح بالسالب.
+//      نفس النتيجة (available = target)، نفس CAS ونفس معالجة STALE/MISMATCH. مفيش clamp.
+//   🔴 `@idempotent(key: $k)` على `inventorySetQuantities` (إلزامي من 2026-04 — غيابه = BAD_REQUEST ومفيش كتابة):
+//      جماعي `audit-set:${batchId}:${inventoryItemId}:${availableAtScan}:${target}` (batchId من الواجهة — لكل «نفّذ»)
+//      فردي  `audit-single:${requestId}:${inventoryItemId}:${delta}` لو `requestId` جاي من الواجهة (ثابت مع إعادة الإرسال)،
+//            غير كده `audit-single:req-<uuid>:${inventoryItemId}:${availableAtScan}:${target}` — ⚠️ الهب لسه مابيبعتش
+//      `requestId` → fallback واحد لكل request (بيحمي retry الـ Worker بس). الدالة بترمي لو المفتاح فاضي.
+//      (الهدف السالب بياخد **نفس** المفتاح — من غير لاحقة، عشان مفتاح الواجهة الثابت يفضل يحمي لو الإعادة قلبت المسار.)
+//   🔴 `CHANGE_FROM_QUANTITY_STALE` / `IDEMPOTENCY_KEY_PARAMETER_MISMATCH` / `IDEMPOTENCY_CONCURRENT_REQUEST` → قراءة available:
+//      = الهدف = نجاح، غير كده رسالة صريحة (CONCURRENT = «النتيجة مش معروفة» + `inProgress: true`، مش فشل نهائي).
+//      `IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED` → رسالة صريحة ومفيش كتابة.
+//   🟠 `get_details` + `bulk_compare`: `-status:cancelled` على `fulfillment_status:unfulfilled` (التوأم مع بعض) —
+//      الفلتر بيرجّع كل الملغي (FULFILLMENT_NOT_REQUIRED) للمنتج؛ الكود كان بيتخطّاه بـ `cancelledAt` بس بعد ما يصفّح عليه.
+//   `audit.min` ما اتغيّرش — نفس شكل الطلب والرد (حقل `inProgress` اختياري جديد بس).
 //
 // v6.9.0 — حارس الأرشفة + أرشفة من الجرد الجماعي (قرار أحمد 27-12-2026):
 //   🔴 `archive_product` بيرفض كمان لو أي متغيّر `committed ≠ 0` (كان `available` بس).
@@ -185,7 +207,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.9.0';
+const WORKER_VERSION = '6.10.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -887,7 +909,7 @@ async function getAllVariantsForAudit(env, token, costLog = null) {
       // استثناء 3: موقوف (ميتافيلد custom.suspended)
       if (isSuspendedNode(v)) continue;
 
-      // مش مخزّن في الموقع ده → مايتجردش من هنا (الكتابة عليه هترجع ITEM_NOT_STOCKED_AT_LOCATION)
+      // مش مخزّن في الموقع ده → مايتجردش من هنا (الكتابة عليه مش هتنجح — ومن 2026-10 مفيش ITEM_NOT_STOCKED_AT_LOCATION في userErrors)
       if (!v.inventoryItem.inventoryLevel) { skippedNoLevel++; continue; }
 
       const levels = v.inventoryItem.inventoryLevel.quantities || [];
@@ -972,7 +994,7 @@ async function getUnfulfilledOrders(env, token, variantId, productId) {
     `;
 
     const data = await shopifyGQL(env, token, gql, {
-      q: `product_id:${productIdNumeric} fulfillment_status:unfulfilled`,
+      q: `product_id:${productIdNumeric} fulfillment_status:unfulfilled -status:cancelled`,   // v6.10.0 — الفلتر بيرجّع الملغي كمان (مقيس 27-12-2026)؛ `cancelledAt` لسه حارس في الكود. نفس التعديل في التوأم getShelfBreakdown
       after: cursor,
     }, 'getUnfulfilledOrders');
     const { nodes, pageInfo } = data.data.orders;
@@ -1168,44 +1190,64 @@ async function archiveProduct(env, token, productId) {
   return { title: p.title, already: false };
 }
 
-// ── Adjust inventory ──────────────────────────────────────────────────────────
+// ── Adjust inventory (الجرد الفردي) ───────────────────────────────────────────
 // ⚠️ الفعل ده **مالوش رجعة** — أي تحقق ممكن يتعمل بيتعمل قبله (Step 5A ⑩①)
-async function adjustInventory(env, token, inventoryItemId, delta) {
-  const locationId   = requireLocationId(env);
-  const now          = new Date().toISOString();
-  const referenceUri = `gid://Stock-Audit-Tool/StockCount/${now}`;
+// v6.10.0 (قرار أحمد 19-11-2026 · graphql-helper §1B-ب): الجرد الفردي بقى على نفس مسار الكتابة الجماعي
+//   (`setInventoryAbsolute`): `inventorySetQuantities` بقيمة **مطلقة** (target = available + delta) + `changeFromQuantity` + `@idempotent`.
+//   الاستثناء الوحيد: target سالب → `inventoryAdjustQuantities` بنفس الـ CAS (شوف `setInventoryAbsolute`).
+//   🔴 `shelfBefore` اللي الواجهة بتبعته = `available + unpackedCommitted` (رصيد **الرف**، مش available على شوبيفاي)
+//      → مايصلحش `changeFromQuantity`. فالـ Worker بيقرا `available` على LOCATION_ID بنفسه **قبل** الكتابة.
+//   الواجهة لسه بتبعت الفرق زي ما هي — الـ Worker هو اللي بيحسب الـ target.
+async function adjustInventory(env, token, inventoryItemId, delta, requestId, fromUi = false) {
+  const deltaInt        = parseInt(delta, 10);
+  const availableAtScan = await readAvailableAtLocation(env, token, inventoryItemId);
+  const target          = availableAtScan + deltaInt;
+  // المفتاح بيتولّد مرة واحدة قبل أي retry (retry الـ `shopifyGQL` على 429/THROTTLED بنفس المفتاح).
+  //   · `requestId` جاي من الواجهة → `audit-single:${requestId}:${inventoryItemId}:${delta}` — **من غير** available/target،
+  //     عشان إعادة إرسال نفس الضغطة من المتصفح (بعد رد ضايع) تيجي بنفس المفتاح حتى لو available اتغيّر بالكتابة الأولى
+  //     → شوبيفاي بترجّع MISMATCH (نفس المفتاح بـ input مختلف) بدل ما تطبّق الفرق مرة تانية.
+  //   · مفيش `requestId` (الهب الحالي) → fallback اتولّد للـ request ده بس + الرصيد + الهدف: بيحمي retry الـ Worker
+  //     **بس** — إعادة الإرسال من المتصفح = request جديد = مفتاح جديد = الفرق بيتطبّق تاني (زي الـ delta القديم بالظبط).
+  const key = fromUi
+    ? `audit-single:${requestId}:${inventoryItemId}:${deltaInt}`
+    : `audit-single:${requestId}:${inventoryItemId}:${availableAtScan}:${target}`;
+  const group = await setInventoryAbsolute(env, token, inventoryItemId, target, availableAtScan, {
+    key,
+    reason:  'correction',   // نفس سبب الفردي القديم — تاريخ مخزون شوبيفاي لسه بيفرّق الفردي عن الجماعي
+    refKind: 'StockCount',
+    staleMsg: `الرصيد على شوبيفاي اتغيّر لحظة الكتابة (بيع أو شحن) — **مفيش أي تعديل اتعمل**، حدّث الصنف وأعد المحاولة`,
+    // نفس الضغطة اتبعتت قبل كده (مفتاح الواجهة ثابت) والرصيد الحالي مش الهدف المحسوب دلوقتي → غالبًا الأولى اتنفّذت
+    ...(fromUi ? {
+      mismatchMsg: `الضغطة دي اتبعتت لشوبيفاي قبل كده (نفس رقم الطلب) — **مفيش أي تعديل اتعمل دلوقتي**. `
+        + `حدّث الصنف واتأكد من الرصيد؛ لو الفرق لسه موجود اعمل ضغطة جديدة`,
+    } : {}),
+  });
+  return { group, availableAtScan, target };
+}
 
-  const adjustGql = `
-    mutation inventoryAdjustQuantities($input: InventoryAdjustQuantitiesInput!) {
-      inventoryAdjustQuantities(input: $input) {
-        userErrors { field message }
-        inventoryAdjustmentGroup {
-          createdAt reason
-          changes { name delta }
-        }
+// ── قراءة available الحي على LOCATION_ID (v6.10.0) ──
+// 🔴 `changeFromQuantity` = available على شوبيفاي **قبل** الكتابة (graphql-helper §1B-ب) — مش رصيد الرف.
+// الصنف اللي مالوش `inventoryLevel` في الموقع بيترفض هنا صراحةً قبل أي كتابة
+// (`ITEM_NOT_STOCKED_AT_LOCATION` اتشال من userErrors في 2026-10 — مايتعتمدش عليه).
+async function readAvailableAtLocation(env, token, inventoryItemId) {
+  const loc = requireLocationId(env);
+  const gql = `
+    query AvailableAtLocation($id: ID!, $loc: ID!) {
+      inventoryItem(id: $id) {
+        id
+        inventoryLevel(locationId: $loc) { quantities(names: ["available"]) { name quantity } }
       }
     }
   `;
-  const adjustData = await shopifyGQL(env, token, adjustGql, {
-    input: {
-      reason:               'correction',
-      name:                 'available',
-      referenceDocumentUri: referenceUri,
-      changes: [{ delta: parseInt(delta, 10), inventoryItemId, locationId }],
-    },
-  }, 'inventoryAdjustQuantities');
-
-  const result     = adjustData.data?.inventoryAdjustQuantities;
-  const userErrors = result?.userErrors || [];
-  if (userErrors.length > 0) {
-    throw new Error('inventoryAdjustQuantities: ' + userErrors.map(e => e.message).join(' | '));
+  const d    = await shopifyGQL(env, token, gql, { id: inventoryItemId, loc }, 'readAvailable');
+  const item = d.data?.inventoryItem;
+  if (!item) throw new Error('readAvailable: الصنف (inventoryItem) مش موجود على شوبيفاي');
+  if (!item.inventoryLevel) {
+    throw new Error('readAvailable: الصنف مش مخزّن في الموقع ده (LOCATION_ID) — مفيش أي تعديل اتعمل');
   }
-  // ③ تأكيد الـ payload — مجموعة تعديل فاضية معناها إن حاجة ما حصلتش
-  const group = result?.inventoryAdjustmentGroup;
-  if (!group?.changes?.length) {
-    throw new Error('inventoryAdjustQuantities: شوبيفاي ما أكدتش تعديل الكمية');
-  }
-  return group;
+  const q = (item.inventoryLevel.quantities || []).find(x => x.name === 'available');
+  if (!q || !Number.isFinite(q.quantity)) throw new Error('readAvailable: شوبيفاي ما رجّعتش رصيد available');
+  return q.quantity;
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -1214,8 +1256,10 @@ async function adjustInventory(env, token, inventoryItemId, delta) {
 //
 // الفرق الجوهري عن مسار الصنف الواحد فوق:
 //
-//   مسار الصنف الواحد : `inventoryAdjustQuantities` بـ delta **نسبي**.
-//                        إعادة التنفيذ بتضاعف التعديل (فخ موثّق في CLAUDE.md).
+//   مسار الصنف الواحد : كان `inventoryAdjustQuantities` بـ delta **نسبي** لحد v6.9.0.
+//                        من v6.10.0 بقى على `setInventoryAbsolute` هو كمان (target = available + delta،
+//                        والـ Worker بيقرا available بنفسه) — مسار كتابة واحد للأداة كلها
+//                        (target سالب → `inventoryAdjustQuantities` جوّه نفس الدالة بنفس الـ CAS).
 //   المسار الجماعي     : `inventorySetQuantities` بقيمة **مطلقة** +
 //                        `changeFromQuantity` = compare-and-swap.
 //
@@ -1334,7 +1378,7 @@ async function getBulkIndex(env, token, costLog = null) {
       if (!v.inventoryItem?.tracked)                         continue;
       if (isSuspendedNode(v))                                 continue;
 
-      // مش مخزّن في الموقع ده خالص → الكتابة عليه هترجع ITEM_NOT_STOCKED_AT_LOCATION.
+      // مش مخزّن في الموقع ده خالص → الكتابة عليه مش هتنجح (ومن 2026-10 مفيش ITEM_NOT_STOCKED_AT_LOCATION في userErrors).
       // بيتشال من الفهرس وبيتعدّ، عشان العدد يبان للموظف بدل ما يختفي في صمت.
       if (!v.inventoryItem.inventoryLevel) { skippedNoLevel++; continue; }
 
@@ -1486,7 +1530,7 @@ async function getColorVariants(env, token, code) {
 async function getShelfBreakdown(env, token, productId) {
   const productIdNumeric = productId.split('/').pop();
   const { map } = await scanShelfOrders(env, token, {
-    q: `product_id:${productIdNumeric} fulfillment_status:unfulfilled`,
+    q: `product_id:${productIdNumeric} fulfillment_status:unfulfilled -status:cancelled`,   // v6.10.0 — الفلتر بيرجّع الملغي كمان (مقيس 27-12-2026)؛ `cancelledAt` لسه حارس في الكود. نفس التعديل في التوأم getUnfulfilledOrders
     label: 'getShelfBreakdown',
   });
   return map;
@@ -1650,14 +1694,54 @@ async function getLiveQuantities(env, token, variantIds) {
 // ─── §BULK::setInventoryAbsolute — الكتابة المطلقة بـ compare-and-swap ───
 // ⚠️ الفعل ده **مالوش رجعة** — أي تحقق ممكن يتعمل بيتعمل قبله (Step 5A ⑩①).
 // الفحوصات التلاتة (Step 5A ②): top-level → userErrors → تأكيد الـ payload.
-async function setInventoryAbsolute(env, token, inventoryItemId, quantity, changeFromQuantity) {
+// v6.10.0 (graphql-helper §1B-ب — إلزامي من 2026-04):
+//   🔴 `@idempotent(key: $k)` — المفتاح بيتولّد **عند المنادي مرة واحدة** ويتبعت هنا، فـ retry الـ `shopifyGQL`
+//      (429/THROTTLED) بيروح بنفس المفتاح = عملية واحدة. الدالة **بترمي لو المفتاح فاضي** — مابتولّدش بديل.
+//   🔴 STALE بيتفحص **قبل** المفتاح: على retry بعد رد ضايع ممكن STALE يبقى معناه إن الكتابة الأولى نجحت →
+//      بنقرا available ونقارنه بالـ target: مطابق = نجاح (`confirmedByRead`)، غير كده تعارض حقيقي برسالة صريحة.
+//      نفس الفحص على `IDEMPOTENCY_KEY_PARAMETER_MISMATCH` (المفتاح اتستخدم قبل كده بـ input مختلف).
+//   🔴 `IDEMPOTENCY_CONCURRENT_REQUEST` (نفس المفتاح لسه شغّال على شوبيفاي) = **نتيجة مش معروفة** مش فشل نهائي →
+//      نفس قراءة STALE: مطابق = نجاح، غير كده خطأ بـ `inProgress` («اتأكد من الرصيد قبل ما تعيد»).
+//      `IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED` = محاولة سابقة بنفس المفتاح فشلت → رسالة صريحة ومفيش كتابة دلوقتي.
+//   🟠 **target سالب** → `inventoryAdjustQuantities` بدل `inventorySetQuantities`: الـ enum بتاع
+//      `InventorySetQuantitiesUserErrorCode` فيه `INVALID_QUANTITY_NEGATIVE` («The quantity can't be negative»)
+//      والفردي القديم (adjust) كان بيسمح لـ available ينزل تحت الصفر (oversold). فالحالة دي بس بتروح
+//      `inventoryAdjustQuantities` بـ `delta = target − changeFromQuantity` + نفس `changeFromQuantity` (CAS) + `@idempotent`
+//      (**نفس** المفتاح من غير لاحقة: مفاتيح الجماعي/الـ fallback فيها الـ target فالمسار ثابت معاها، ومفتاح الواجهة
+//      الثابت لازم يفضل واحد لو إعادة الإرسال قلبت الهدف من موجب لسالب) — نفس النتيجة النهائية (available = target) ونفس معالجة STALE/MISMATCH/CONCURRENT.
+//      ⛔ مفيش clamp لصفر — ده كان هيكتب رقم غير اللي اتعدّ بصمت.
+//   الفردي (`adjustInventory`) بيعدّي من هنا كمان بـ `reason`/`refKind`/`staleMsg`/`mismatchMsg` بتوعه.
+async function setInventoryAbsolute(env, token, inventoryItemId, quantity, changeFromQuantity, opts = {}) {
+  const baseKey = String(opts.key || '').trim();
+  if (!baseKey) throw new Error('inventorySetQuantities: مفتاح الـ idempotency فاضي — مفيش كتابة');
+  // ⛔ null/undefined هنا بيلغي الحماية — ممنوع في الستاك
+  if (!Number.isFinite(changeFromQuantity)) {
+    throw new Error('inventorySetQuantities: changeFromQuantity مش رقم — مفيش كتابة');
+  }
+  if (!Number.isFinite(quantity)) throw new Error('inventorySetQuantities: الهدف مش رقم — مفيش كتابة');
   const locationId   = requireLocationId(env);
   const now          = new Date().toISOString();
-  const referenceUri = `gid://Stock-Audit-Tool/BulkStockCount/${now}`;
+  const referenceUri = `gid://Stock-Audit-Tool/${opts.refKind || 'BulkStockCount'}/${now}`;
+  const reason       = opts.reason || BULK_ADJUST_REASON;
 
-  const gql = `
-    mutation inventorySetQuantities($input: InventorySetQuantitiesInput!) {
-      inventorySetQuantities(input: $input) {
+  // target سالب → adjust (شوف التعليق فوق). نفس المفتاح في المسارين (مفيش لاحقة).
+  const useAdjust = quantity < 0;
+  const opName    = useAdjust ? 'inventoryAdjustQuantities' : 'inventorySetQuantities';
+  const key       = baseKey;
+
+  const gql = useAdjust ? `
+    mutation inventoryAdjustQuantities($input: InventoryAdjustQuantitiesInput!, $k: String!) {
+      inventoryAdjustQuantities(input: $input) @idempotent(key: $k) {
+        userErrors { field message code }
+        inventoryAdjustmentGroup {
+          createdAt reason
+          changes { name delta }
+        }
+      }
+    }
+  ` : `
+    mutation inventorySetQuantities($input: InventorySetQuantitiesInput!, $k: String!) {
+      inventorySetQuantities(input: $input) @idempotent(key: $k) {
         userErrors { field message code }
         inventoryAdjustmentGroup {
           createdAt reason
@@ -1666,41 +1750,75 @@ async function setInventoryAbsolute(env, token, inventoryItemId, quantity, chang
       }
     }
   `;
-  const data = await shopifyGQL(env, token, gql, {
-    input: {
-      reason:               BULK_ADJUST_REASON,
-      name:                 'available',
-      referenceDocumentUri: referenceUri,
-      quantities: [{
-        inventoryItemId,
-        locationId,
-        quantity,
-        // 🔴 القلب: لو الرصيد الحالي على شوبيفاي مش مطابق للي الموظف عدّ عليه،
-        //    الميوتيشن بترفض بـ CHANGE_FROM_QUANTITY_STALE و**مفيش أي كتابة**.
-        //    تمرير null هنا كان هيلغي الحماية بالكامل.
-        changeFromQuantity,
-      }],
-    },
-  }, 'inventorySetQuantities');
+  const input = useAdjust ? {
+    reason,
+    name:                 'available',
+    referenceDocumentUri: referenceUri,
+    changes: [{
+      inventoryItemId,
+      locationId,
+      delta: quantity - changeFromQuantity,
+      // 🔴 نفس الـ CAS: الرصيد اتغيّر من ساعة القراءة → CHANGE_FROM_QUANTITY_STALE ومفيش كتابة
+      changeFromQuantity,
+    }],
+  } : {
+    reason,
+    name:                 'available',
+    referenceDocumentUri: referenceUri,
+    quantities: [{
+      inventoryItemId,
+      locationId,
+      quantity,
+      // 🔴 القلب: لو الرصيد الحالي على شوبيفاي مش مطابق للي الموظف عدّ عليه،
+      //    الميوتيشن بترفض بـ CHANGE_FROM_QUANTITY_STALE و**مفيش أي كتابة**.
+      //    تمرير null هنا كان هيلغي الحماية بالكامل.
+      changeFromQuantity,
+    }],
+  };
+  const data = await shopifyGQL(env, token, gql, { k: key, input }, opName);
 
-  const result     = data.data?.inventorySetQuantities;
+  const result     = data.data?.[opName];
   const userErrors = result?.userErrors || [];
   if (userErrors.length > 0) {
-    const stale = userErrors.some(e => e.code === 'CHANGE_FROM_QUANTITY_STALE');
-    const msg   = userErrors.map(e => e.message).join(' | ');
-    const err   = new Error(stale
-      ? `الرصيد على شوبيفاي اتغيّر بعد ما عدّيت الصنف ده (بيع أو شحن) — `
-        + `**مفيش أي تعديل اتعمل عليه**، أعد عدّه لوحده من تاب الجرد`
-      : `inventorySetQuantities: ${msg}`);
-    err.stale = stale;
+    const has        = code => userErrors.some(e => e.code === code);
+    const stale      = has('CHANGE_FROM_QUANTITY_STALE');
+    const mismatch   = has('IDEMPOTENCY_KEY_PARAMETER_MISMATCH');
+    const concurrent = has('IDEMPOTENCY_CONCURRENT_REQUEST');
+    const prevFailed = has('IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED');
+    const msg        = userErrors.map(e => e.message).join(' | ');
+    if (stale || mismatch || concurrent) {
+      // قاعدة ١ (graphql-helper §1B-ب): ممكن الكتابة الأولى تكون نجحت والرد ضاع (أو لسه شغّالة) — اقرا قبل ما تحكم
+      let nowAvailable = null;
+      try { nowAvailable = await readAvailableAtLocation(env, token, inventoryItemId); } catch { /* القراءة فشلت → تعارض */ }
+      if (nowAvailable === quantity) {
+        return { confirmedByRead: true, available: nowAvailable, changes: [] };
+      }
+    }
+    const err = new Error(stale
+      ? (opts.staleMsg
+          || `الرصيد على شوبيفاي اتغيّر بعد ما عدّيت الصنف ده (بيع أو شحن) — `
+           + `**مفيش أي تعديل اتعمل عليه**، أعد عدّه لوحده من تاب الجرد`)
+      : concurrent
+        ? `${opName}: نفس العملية لسه شغّالة على شوبيفاي — **النتيجة مش معروفة لسه** (ممكن تكون اتنفّذت). `
+          + `استنى ثواني وحدّث الرصيد واتأكد منه **قبل** أي إعادة`
+      : mismatch
+        ? (opts.mismatchMsg
+            || `${opName}: مفتاح العملية اتستخدم قبل كده بقيم مختلفة والرصيد الحالي مش الهدف — `
+             + `**مفيش أي تعديل اتعمل**، حدّث الأرصدة وأعد المحاولة`)
+      : prevFailed
+        ? `${opName}: محاولة سابقة بنفس مفتاح العملية فشلت على شوبيفاي — **مفيش أي تعديل اتعمل دلوقتي**، `
+          + `حدّث الصنف وابدأ العملية من جديد`
+        : `${opName}: ${msg}`);
+    err.stale      = stale;
+    err.inProgress = concurrent;
     throw err;
   }
   // ③ `userErrors: []` معناها «مفيش اعتراض»، مش «اتنفّذت»
   const group = result?.inventoryAdjustmentGroup;
   if (!group?.changes?.length) {
-    throw new Error('inventorySetQuantities: شوبيفاي ما أكدتش تعديل الكمية');
+    throw new Error(`${opName}: شوبيفاي ما أكدتش تعديل الكمية`);
   }
-  return group;
+  return useAdjust ? { ...group, via: 'adjust' } : group;
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -2144,6 +2262,9 @@ export default {
 
         const employee = body.employee || '';
         const batchId  = String(body.batchId || '').slice(0, 48) || null;
+        // v6.10.0 — جزء مفتاح الـ idempotency: `batchId` من الواجهة (بيتولّد مرة لكل «نفّذ» في `executeBulk`)،
+        // ولو ما وصلش → واحد لكل request، بيتولّد **مرة هنا** قبل أي كتابة/retry (مش جوّه الحلقة).
+        const idemBatch = batchId || `req-${crypto.randomUUID()}`;
         // قايمة بيضا — أي قيمة تانية بتتتجاهل (مفيش نص حر داخل `extra`)
         const scope    = BULK_SCOPES.has(body.scope) ? body.scope : null;
         const items    = Array.isArray(body.items) ? body.items : [];
@@ -2223,19 +2344,25 @@ export default {
           let status       = 'success';
           let errorMsg     = null;
           let stale        = false;
+          let inProgress   = false;   // IDEMPOTENCY_CONCURRENT_REQUEST — النتيجة مش معروفة (مش فشل نهائي)
           let auditDate    = null;
           let newAvailable = null;
 
           if (p.delta !== 0) {
             try {
               const target = p.availableAtScan + p.delta;
-              await setInventoryAbsolute(env, token, p.inventoryItemId, target, p.availableAtScan);
+              const key    = `audit-set:${idemBatch}:${p.inventoryItemId}:${p.availableAtScan}:${target}`;
+              const r = await setInventoryAbsolute(env, token, p.inventoryItemId, target, p.availableAtScan, { key });
               newAvailable = target;
-              actions.push(`inventorySetQuantities: available ${p.availableAtScan} → ${target}`);
+              const op = target < 0 ? 'inventoryAdjustQuantities (هدف سالب)' : 'inventorySetQuantities';
+              actions.push(r.confirmedByRead
+                ? `${op}: available = ${target} بالفعل (STALE/MISMATCH/CONCURRENT على retry — اتأكد بالقراءة)`
+                : `${op}: available ${p.availableAtScan} → ${target}`);
             } catch (e) {
-              status   = 'error';
-              errorMsg = e.message;
-              stale    = !!e.stale;
+              status     = 'error';
+              errorMsg   = e.message;
+              stale      = !!e.stale;
+              inProgress = !!e.inProgress;
             }
           }
 
@@ -2280,6 +2407,7 @@ export default {
               extra: {
                 result: status, actions, warnings, error: errorMsg,
                 mode: 'bulk', batchId, stale,
+                ...(inProgress ? { inProgress } : {}),
                 ...(scope ? { scope } : {}),
                 counted:   p.counted,
                 expected:  p.expected,
@@ -2296,6 +2424,7 @@ export default {
             sku:       p.sku,
             status, actions, warnings, logged, logError,
             error: errorMsg, stale,
+            ...(inProgress ? { inProgress } : {}),
             auditDate, newAvailable,
             delta: p.delta, counted: p.counted, expected: p.expected,
           });
@@ -2339,6 +2468,11 @@ export default {
         }
         const shelfRaw    = parseInt(body.shelfBefore ?? 0, 10);
         const shelfBefore = Number.isFinite(shelfRaw) ? shelfRaw : 0;
+        // v6.10.0 — `requestId` لكل ضغطة من الواجهة (جزء مفتاح الـ idempotency — شوف `adjustInventory`). الهب لسه مابيبعتهوش →
+        // fallback: واحد لكل request بيتولّد **مرة هنا** قبل الكتابة (بيحمي retry الـ Worker بس، مش إعادة الإرسال من المتصفح).
+        const reqRaw    = String(body.requestId || '');
+        const reqFromUi = /^[A-Za-z0-9._:-]{8,64}$/.test(reqRaw);
+        const requestId = reqFromUi ? reqRaw : `req-${crypto.randomUUID()}`;
         requireLocationId(env);          // بيرمي قبل أي كتابة لو ناقص
 
         // ⑤ الأكشنز بتتملي أول بأول — لو رمى استثناء في النص، اللي حصل بيفضل مسجّل
@@ -2348,13 +2482,19 @@ export default {
         let errorMsg   = null;
         let auditDate  = null;
         let adjustment = null;
+        let inProgress = false;   // IDEMPOTENCY_CONCURRENT_REQUEST — النتيجة مش معروفة (مش فشل نهائي)
 
         try {
-          adjustment = await adjustInventory(env, token, inventoryItemId, deltaInt);
-          actions.push(`inventoryAdjustQuantities: ${deltaInt > 0 ? '+' : ''}${deltaInt}`);
+          const r = await adjustInventory(env, token, inventoryItemId, deltaInt, requestId, reqFromUi);
+          adjustment = r.group;
+          const op = r.target < 0 ? 'inventoryAdjustQuantities (هدف سالب)' : 'inventorySetQuantities';
+          actions.push(r.group?.confirmedByRead
+            ? `${op}: available = ${r.target} بالفعل (STALE/MISMATCH/CONCURRENT — اتأكد بالقراءة)`
+            : `${op}: available ${r.availableAtScan} → ${r.target} (${deltaInt > 0 ? '+' : ''}${deltaInt})`);
         } catch (e) {
-          status   = 'error';
-          errorMsg = e.message;
+          status     = 'error';
+          errorMsg   = e.message;
+          inProgress = !!e.inProgress;
         }
 
         // ⑩② الفشل **بعد** الفعل الأساسي = warning مش error، ومعاه إجراء الإصلاح
@@ -2386,7 +2526,7 @@ export default {
             valueBefore:  shelfBefore,
             valueAfter:   shelfBefore + deltaInt,
             notes:        notes        || null,
-            extra:        { result: status, actions, warnings, error: errorMsg },
+            extra:        { result: status, actions, warnings, error: errorMsg, ...(inProgress ? { inProgress } : {}) },
           });
         } catch (e) { logged = false; logError = e.message; }
 
@@ -2394,6 +2534,7 @@ export default {
           ok: status !== 'error',
           status, actions, warnings, logged, logError,
           error: errorMsg,
+          ...(inProgress ? { inProgress } : {}),
           adjustment, auditDate,
         }, 200, request);
       }
