@@ -8,7 +8,7 @@
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.10.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.11.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -380,15 +380,17 @@ git show 7f0cce9:index.html
 |---|---|
 | ecommoda-worker-builder | v3.8.0 |
 | ecommoda-html-builder | v8.3.1 |
-| ecommoda-constants | v3.1.0 |
-| shopify-graphql-helper | v1.0.0 |
+| ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
+| shopify-graphql-helper | v3.4.0 (§1B-ب/ج — بنود 2026-10 فقط: `@idempotent` · `changeFromQuantity` · فلتر `unfulfilled` — باقي البنود ماتراجعتش) |
 
-آخر مطابقة: 24-11-2026 · `index.js` v6.2.3 · `index.html` v6.14.3 (تاريخي — الواجهة اتحذفت من الريبو ده)
+آخر مطابقة: 27-12-2026 · `index.js` v6.11.0 (Shopify Admin API `2026-10`) · `index.html` v6.14.3 (تاريخي — الواجهة اتحذفت من الريبو ده)
 🔴 معلّقة: — لا شيء
 
 ## مسائل مفتوحة
 
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
+
+اتغيّر في Worker v6.11.0 (27-12-2026): **Shopify Admin API `2026-01` → `2026-10`** (URL الـ GraphQL بس). الإصلاحات اللي الترقية محتاجاها نزلت قبلها في v6.10.0 (سطر تحت). `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش على شوبيفاي حقيقي — الاختبار الحي المطلوب في سطر v6.10.0 يتعاد بعد الـ Promote على 2026-10. 🟡 `ProductVariant.barcode` (deprecated على 2026-10 — بيرجّع أول باركود بس) لسه مستخدم في v6.11.0؛ الانتقال لـ `barcodes` في commit منفصل بعد الـ bump (v6.12.0).
 
 اتغيّر في Worker v6.10.0 (27-12-2026 — تجهيز 2026-10، شغّال على 2026-01): الجرد الفردي على `inventorySetQuantities` (الـ Worker بيقرا available بنفسه) · `@idempotent(key:)` · معالجة STALE/MISMATCH/CONCURRENT بالقراءة · target سالب → `inventoryAdjustQuantities` بنفس الـ CAS (🟠 قرار تقديري لمراجعة أحمد — فوق في «الكتابة») · `-status:cancelled` على مسح الأوردرات لكل منتج. `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش على شوبيفاي حقيقي — مطلوب اختبار حي: فردي + جماعي · نفس الطلب مرتين = تغيير واحد · رصيد اتغيّر بين القراءة والكتابة → STALE ومفيش كتابة · retry بعد نجاح الأولى → نجاح · صنف هدفه سالب (العدّ أقل من غير المغلَّف). 🟡 الهب لسه مابيبعتش `requestId` للجرد الفردي (المفتاح بـ fallback لكل request).
 
@@ -499,6 +501,6 @@ node <skill>/scripts/js-undef-check.js index.html # Step 9B — الربط
 
 ---
 
-آخر تحديث: 12-10-2026 — 10:30
+آخر تحديث: 27-12-2026 — 21:15
 
 </div>

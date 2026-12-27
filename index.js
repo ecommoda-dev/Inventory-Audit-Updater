@@ -1,10 +1,15 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.10.0
+// inventory-audit-updater-worker — EcomModa v6.11.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
-// skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+// skills: worker-builder v3.8.0 · constants v6.5.0 (§1 API Version فقط) · shopify-graphql-helper v3.4.0 (§1B 2026-10 فقط) — 27-12-2026
+//
+// v6.11.0 — Shopify Admin API 2026-01 → 2026-10 (رقم الإصدار في URL الـ GraphQL بس — `shopifyGQL`).
+//   الإصلاحات اللي الترقية محتاجاها نزلت في v6.10.0 (تتجرّب على 2026-01 قبل الـ bump). `audit.min` ما اتغيّرش.
+//   🟡 `orderUpdate` بـ `shippingAddress` بيعيد حساب الضرايب على 2026-10 — الأداة مابتناديهوش (صفر أثر).
+//   🟡 `ProductVariant.barcode` deprecated على 2026-10 (أول باركود بس) — لسه مستخدم هنا؛ الانتقال لـ `barcodes` في v6.12.0.
 //
 // v6.10.0 — تجهيز Shopify Admin API 2026-10 (graphql-helper §1B-ب — قرار أحمد 19-11-2026). الـ directive مقبول على 2026-01:
 //   🔴 الجرد الفردي (`adjust_inventory`) اتحوّل من `inventoryAdjustQuantities` (delta نسبي) لـ `inventorySetQuantities`
@@ -207,7 +212,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.10.0';
+const WORKER_VERSION = '6.11.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -707,7 +712,7 @@ async function shopifyGQL(env, token, query, variables = {}, label = 'shopifyGQL
   for (;;) {
     let res;
     try {
-      res = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/2026-01/graphql.json`, {
+      res = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/2026-10/graphql.json`, {
         method: 'POST',
         headers: {
           'Content-Type':           'application/json',
