@@ -1,10 +1,15 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.8.0
+// inventory-audit-updater-worker — EcomModa v6.9.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v3.8.0 · constants v4.3.0 · shopify-graphql-helper v2.4.0 — 13-10-2026
+//
+// v6.9.0 — حارس الأرشفة + أرشفة من الجرد الجماعي (قرار أحمد 27-12-2026):
+//   🔴 `archive_product` بيرفض كمان لو أي متغيّر `committed ≠ 0` (كان `available` بس).
+//   🟢 بيقبل `scope` (`color` | `bulk`) ويكتبه في `extra.scope`. صفر `type` جديد.
+//   `audit.min` ما اتغيّرش: الواجهة بتفحص `committed` بنفسها كمان.
 //
 // v6.8.0 — صور المنتجات في «أولويات المنتجات» (قرار أحمد 05-12-2026):
 //   `get_audit_priorities` بيرجّع `productImages` = { [productId]: url } (مرة لكل منتج/لون — مش لكل variant) من
@@ -180,7 +185,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.8.0';
+const WORKER_VERSION = '6.9.0';
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -1124,7 +1129,7 @@ async function archiveProduct(env, token, productId) {
           nodes {
             sku
             inventoryItem {
-              inventoryLevel(locationId: $loc) { quantities(names: ["available"]) { name quantity } }
+              inventoryLevel(locationId: $loc) { quantities(names: ["available", "committed"]) { name quantity } }
             }
           }
         }
@@ -1139,11 +1144,12 @@ async function archiveProduct(env, token, productId) {
   const nonZero = [];
   for (const v of (p.variants?.nodes || [])) {
     const qs = v.inventoryItem?.inventoryLevel?.quantities || [];
-    const av = Number((qs.find(x => x.name === 'available') || {}).quantity) || 0;
-    if (av !== 0) nonZero.push(`${v.sku || '—'}: ${av}`);
+    const qty = name => Number((qs.find(x => x.name === name) || {}).quantity) || 0;
+    const av = qty('available'), co = qty('committed');
+    if (av !== 0 || co !== 0) nonZero.push(`${v.sku || '—'}: ${av}${co ? ` (محجوز ${co})` : ''}`);
   }
   if (nonZero.length) {
-    const err = new Error(`ممنوع الأرشفة — فيه رصيد Available مش صفر (${nonZero.join(' · ')})`);
+    const err = new Error(`ممنوع الأرشفة — فيه رصيد Available أو Committed مش صفر (${nonZero.join(' · ')})`);
     err.code = 'NOT_ZERO';
     throw err;
   }
@@ -2398,6 +2404,7 @@ export default {
         const body = await request.json().catch(() => ({}));
         const employee = body.employee || '';
         const label    = String(body.label || '').slice(0, 120);
+        const scope    = BULK_SCOPES.has(body.scope) || body.scope === 'bulk' ? body.scope : 'color';
         const ids      = [...new Set((Array.isArray(body.productIds) ? body.productIds : []).map(String))];
         if (!ids.length || ids.length > 5 || ids.some(x => !/^gid:\/\/shopify\/Product\/\d+$/.test(x))) {
           return json({ ok: false, error: 'productIds مطلوبة (١–٥ معرّفات صالحة)' }, 400, request);
@@ -2416,8 +2423,8 @@ export default {
                 employee: employee || null,
                 sku: label || null, productTitle: title || null,
                 delta: 0, valueBefore: 0, valueAfter: 0,
-                notes: 'أرشفة المنتج (كل الـ Available = 0)',
-                extra: { result: 'success', mode: 'archive', scope: 'color', productId: pid, actions: ['productUpdate: ARCHIVED'] },
+                notes: 'أرشفة المنتج (كل الـ Available والـ Committed = 0)',
+                extra: { result: 'success', mode: 'archive', scope, productId: pid, actions: ['productUpdate: ARCHIVED'] },
               });
             } catch (e) { logged = false; logError = e.message; }
           }
