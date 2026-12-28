@@ -8,7 +8,7 @@
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.9.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.12.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -196,12 +196,41 @@ NB1906 / White / 41..45  →  منتج تاني خالص
 
 ### الكتابة: مطلقة مش نسبية
 
-| | الجرد الفردي | الجرد الجماعي |
+> 🔴 **من Worker v6.10.0 (قرار أحمد 19-11-2026):** الجرد الفردي اتحوّل هو كمان لـ `inventorySetQuantities` — مسار كتابة واحد
+> (`setInventoryAbsolute`). الواجهة لسه بتبعت الفرق، والـ Worker **بيقرا available على `LOCATION_ID` بنفسه**
+> (لأن `shelfBefore` = رصيد الرف `available + غير المغلَّف`، مش available) ويكتب `target = available + delta`.
+> الجدول تحت بيوصف الوضع لحد v6.9.0 (عمود الفردي تاريخي).
+>
+> 🟠 **قرار تقديري لمراجعة أحمد (مراجعة 27-12-2026) — بيعدّل جزئيًا قرار 19-11 «مفيش `inventoryAdjustQuantities` في الأداة»:**
+> لو **target < 0** (فردي أو جماعي) الكتابة بتروح `inventoryAdjustQuantities` بـ `delta = target − available` + نفس
+> `changeFromQuantity` + `@idempotent` (**نفس** المفتاح، من غير لاحقة) — نفس الدالة ونفس معالجة STALE/MISMATCH/CONCURRENT.
+> السبب: `InventorySetQuantitiesUserErrorCode` على 2026-10 فيه `INVALID_QUANTITY_NEGATIVE` («The quantity can't be negative»)،
+> والفردي القديم (adjust) كان بيسمح لـ available ينزل تحت الصفر (oversold — العدّ أقل من غير المغلَّف). الـ docs مش قاطعة
+> (نفس الـ enum فيه `INVALID_QUANTITY_TOO_LOW` بحد −1,000,000,000) ومفيش كتابة حية تتجرّب — فالـ adjust هو الطريق اللي
+> نتيجته (available = target) مضمونة في الحالتين. ⛔ مفيش clamp لصفر. لو أحمد عايز يرفض السالب بدل كده → رسالة «مفيش كتابة: الهدف سالب».
+> في الجماعي ده تغيير محتمل: قبل كده الهدف السالب كان بيروح `inventorySetQuantities` (ولو شوبيفاي رفضته كان بيطلع `error`).
+
+| | الجرد الفردي (لحد v6.9.0) | الجرد الجماعي (والفردي من v6.10.0) |
 |---|---|---|
-| الميوتيشن | `inventoryAdjustQuantities` | `inventorySetQuantities` |
+| الميوتيشن | `inventoryAdjustQuantities` | `inventorySetQuantities` + `@idempotent(key:)` |
 | القيمة | فرق **نسبي** | رقم **مطلق** + `changeFromQuantity` (CAS) |
-| السبب في شوبيفاي | `correction` | `cycle_count_available` |
+| السبب في شوبيفاي | `correction` (لسه في الفردي) | `cycle_count_available` |
 | إعادة التنفيذ | **بتضاعف التعديل** ⛔ | بتترفض بلا أي أثر ✅ |
+
+**مفاتيح الـ idempotency (v6.10.0 — graphql-helper §1B-ب):**
+```
+جماعي          : audit-set:${batchId}:${inventoryItemId}:${availableAtScan}:${target}   ← batchId من الواجهة لكل «نفّذ» (لو غايب: واحد لكل request)
+فردي + requestId: audit-single:${requestId}:${inventoryItemId}:${delta}                 ← requestId من الواجهة لكل ضغطة (ثابت مع إعادة الإرسال)
+فردي بدونه      : audit-single:req-<uuid>:${inventoryItemId}:${availableAtScan}:${target} ← fallback بيتولّد مرة لكل request
+target سالب     : نفس المفتاح بالظبط (inventoryAdjustQuantities — مفيش لاحقة، عشان مفتاح الواجهة يفضل واحد لو الهدف قلب سالب)
+```
+⚠️ **الهب لسه مابيبعتش `requestId`** → الـ Worker بيولّد واحد لكل request (بيحمي retry الـ Worker على 429/THROTTLED **بس**) —
+إعادة الإرسال من المتصفح بعد رد ضايع = عملية جديدة (زي الـ delta القديم بالظبط).
+لما الهب يبعت `requestId` ثابت للضغطة، المفتاح مابيدخلوش available/target، فإعادة إرسال نفس الضغطة بعد ما الأولى اتنفّذت بتيجي بنفس
+المفتاح وinput مختلف → `IDEMPOTENCY_KEY_PARAMETER_MISMATCH` → رسالة «الضغطة دي اتبعتت قبل كده — مفيش تعديل دلوقتي» بدل ما الفرق يتطبّق تاني.
+`CHANGE_FROM_QUANTITY_STALE` / `IDEMPOTENCY_KEY_PARAMETER_MISMATCH` / `IDEMPOTENCY_CONCURRENT_REQUEST` → قراية available: = الهدف → نجاح (`confirmedByRead`)،
+غير كده رسالة صريحة ومفيش كتابة — وفي CONCURRENT الرسالة «النتيجة مش معروفة، اتأكد قبل ما تعيد» + `inProgress: true` في الرد/السجل/`results[]`.
+`IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED` → رسالة صريحة («محاولة سابقة بنفس المفتاح فشلت — ابدأ من جديد») ومفيش كتابة.
 
 **ليه:** في الجرد الجماعي بيعدّي وقت طويل بين العدّ على الرف والضغط على «نفّذ».
 مع الفرق النسبي، بيعة واحدة في النص معناها إن التعديل بيتطبّق على رصيد تاني —
@@ -218,6 +247,7 @@ extra.mode    = 'bulk'
 extra.batchId = 'bulk-<base36>'   ← بيلمّ جلسة التنفيذ الواحدة
 extra.counted · extra.expected · extra.available · extra.committed · extra.packed
 extra.stale   = true لو شوبيفاي رفضت لتغيّر الرصيد
+extra.inProgress = true لو شوبيفاي ردّت IDEMPOTENCY_CONCURRENT_REQUEST (النتيجة مش معروفة — v6.10.0؛ بيتكتب بس لما يبقى true)
 ```
 
 > استعلام صفوف الجرد الجماعي:
@@ -242,6 +272,14 @@ extra.stale   = true لو شوبيفاي رفضت لتغيّر الرصيد
 
 🔴 **السقوف بترجع للواجهة من `get_bulk_index`** (`chunkHint`/`maxBatch`/`compareChunkHint`/…) —
 الواجهة مابتكتبش أرقامها عندها عشان مايبقاش فيه مصدرين بيتعتّقوا.
+
+### الباركود على 2026-10 (من Worker v6.12.0 — graphql-helper §1B-د)
+
+- القراءة بقت `barcodes(first: 20) { nodes { type value } }` (الـ `barcode` القديم deprecated = **أول** واحد بس، والترتيب مش مضمون).
+- الرد فيه `barcode` = أول قيمة (للعرض — الواجهة ما اتغيّرتش) + `barcodes` = كل القيم (`list_skus` · `lookup_barcode` · `get_bulk_index`).
+- `dupBarcodes` بيفهرس **كل** القيم (قرار أحمد) — باركود تاني على متغيّر يتكرر مع متغيّر تاني بيتكشف.
+- البحث بالسكانر (`barcode:${barcode}`) ما اتغيّرش. ⚠️ خريطة المسح في الواجهة (`byBarcode`) لسه على `barcode` (الأول) بس —
+  متغيّر عنده أكتر من باركود، مسح غير الأول في الجرد الجماعي بيطلع «مش في الفهرس» لحد ما الهب يقرا `barcodes`.
 
 ### توأم لازم يفضل متزامن
 
@@ -312,6 +350,7 @@ SELECT COUNT(*) FROM logs WHERE tool = 'inventory_audit' AND type = 'adjustment'
   الميوتيشن. برضه لازم يتأكد من الداشبورد بعد أي نقل.
 - **`delta` نسبي مش مطلق.** إعادة تنفيذ نفس التعديل بتضاعفه. عشان كده نتيجة
   `warning` بتقول صراحةً «متعيدش التعديل» — الكمية اتحركت خلاص.
+  (من v6.10.0 الكتابة نفسها مطلقة + CAS، بس الـ target محسوب من available **وقت الطلب** — فضغطة جديدة لسه بتطبّق الفرق تاني.)
 - **رابط الواجهة بقى constant في الكود** (`WORKER_URL` في `§CONFIG`) — مش في
   `localStorage` ومش حقل إعدادات. الموظف اللي عنده `stockaudit_worker_url`
   قديم محفوظ في المتصفح مش هيتأثر، القيمة بقت متجاهلة.
@@ -349,15 +388,21 @@ git show 7f0cce9:index.html
 |---|---|
 | ecommoda-worker-builder | v3.8.0 |
 | ecommoda-html-builder | v8.3.1 |
-| ecommoda-constants | v3.1.0 |
-| shopify-graphql-helper | v1.0.0 |
+| ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
+| shopify-graphql-helper | v3.4.0 (§1B-ب/ج/د — بنود 2026-10 فقط: `@idempotent` · `changeFromQuantity` · فلتر `unfulfilled` · `barcodes` — باقي البنود ماتراجعتش) |
 
-آخر مطابقة: 24-11-2026 · `index.js` v6.2.3 · `index.html` v6.14.3 (تاريخي — الواجهة اتحذفت من الريبو ده)
+آخر مطابقة: 27-12-2026 · `index.js` v6.12.0 (Shopify Admin API `2026-10`) · `index.html` v6.14.3 (تاريخي — الواجهة اتحذفت من الريبو ده)
 🔴 معلّقة: — لا شيء
 
 ## مسائل مفتوحة
 
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
+
+اتغيّر في Worker v6.12.0 (27-12-2026): `barcode` (deprecated) → `barcodes(first: 20)` في list_skus · lookup_barcode · get_bulk_index · get_color_variants — الرد فيه `barcode` = أول قيمة + `barcodes` = كل القيم، و`dupBarcodes` بيفهرس كل القيم. **بعد** الـ bump عن قصد: `ProductVariant.barcodes` موثّق على 2026-10 ومفيش دليل إنه موجود على 2026-01. `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش حي — بعد الـ Promote: باركود مكرر بين متغيّرين بيظهر في النافذة · مسح بالسكانر لسه بيلاقي الصنف.
+
+اتغيّر في Worker v6.11.0 (27-12-2026): **Shopify Admin API `2026-01` → `2026-10`** (URL الـ GraphQL بس). الإصلاحات اللي الترقية محتاجاها نزلت قبلها في v6.10.0 (سطر تحت). `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش على شوبيفاي حقيقي — الاختبار الحي المطلوب في سطر v6.10.0 يتعاد بعد الـ Promote على 2026-10. 🟡 `ProductVariant.barcode` (deprecated على 2026-10 — بيرجّع أول باركود بس) لسه مستخدم في v6.11.0؛ الانتقال لـ `barcodes` في commit منفصل بعد الـ bump (v6.12.0).
+
+اتغيّر في Worker v6.10.0 (27-12-2026 — تجهيز 2026-10، شغّال على 2026-01): الجرد الفردي على `inventorySetQuantities` (الـ Worker بيقرا available بنفسه) · `@idempotent(key:)` · معالجة STALE/MISMATCH/CONCURRENT بالقراءة · target سالب → `inventoryAdjustQuantities` بنفس الـ CAS (🟠 قرار تقديري لمراجعة أحمد — فوق في «الكتابة») · `-status:cancelled` على مسح الأوردرات لكل منتج. `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش على شوبيفاي حقيقي — مطلوب اختبار حي: فردي + جماعي · نفس الطلب مرتين = تغيير واحد · رصيد اتغيّر بين القراءة والكتابة → STALE ومفيش كتابة · retry بعد نجاح الأولى → نجاح · صنف هدفه سالب (العدّ أقل من غير المغلَّف). 🟡 الهب لسه مابيبعتش `requestId` للجرد الفردي (المفتاح بـ fallback لكل request).
 
 اتغيّر في Worker v6.9.0 (27-12-2026 — هب v1.118.0): `archive_product` بيرفض كمان لو `committed ≠ 0` · بيقبل `scope: 'bulk'` في `extra.scope` (الأرشفة من الجرد الجماعي). `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش على شوبيفاي حقيقي لحد Promote.
 
@@ -466,6 +511,6 @@ node <skill>/scripts/js-undef-check.js index.html # Step 9B — الربط
 
 ---
 
-آخر تحديث: 12-10-2026 — 10:30
+آخر تحديث: 27-12-2026 — 21:15
 
 </div>
