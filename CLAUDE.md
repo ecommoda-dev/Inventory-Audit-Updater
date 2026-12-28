@@ -8,7 +8,7 @@
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.12.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.13.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -42,7 +42,7 @@
 | `get_logs` | صفحة واحدة من السجل (100 صف) — فلترة وترتيب server-side |
 | `get_logs_count` | العدد الكلي المطابق للفلاتر |
 | `get_logs_export` | التصدير لحد `LOG_EXPORT_MAX` + `{cap, total, truncated}` |
-| `diag` | فحص ذاتي بدون كتابة (env · D1 · OAuth · الصلاحيات · LOCATION_ID · التوقيت · CORS) |
+| `diag` | فحص ذاتي بدون كتابة (env · D1 · OAuth · الصلاحيات · LOCATION_ID · تطبيق شوبيفاي (Custom App) · شوبيفاي API version المطلوب · الفعلي · `throttleStatus` · `actualQueryCost` · التوقيت · CORS) |
 | `get_config` | نسخة الـ Worker — الواجهة بتقارنها بـ `MIN_WORKER_VERSION` |
 
 ## D1
@@ -386,17 +386,19 @@ git show 7f0cce9:index.html
 
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
-| ecommoda-worker-builder | v3.8.0 |
+| ecommoda-worker-builder | v4.6.1 |
 | ecommoda-html-builder | v8.3.1 |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | shopify-graphql-helper | v3.4.0 (§1B-ب/ج/د — بنود 2026-10 فقط: `@idempotent` · `changeFromQuantity` · فلتر `unfulfilled` · `barcodes` — باقي البنود ماتراجعتش) |
 
-آخر مطابقة: 27-12-2026 · `index.js` v6.12.0 (Shopify Admin API `2026-10`) · `index.html` v6.14.3 (تاريخي — الواجهة اتحذفت من الريبو ده)
+آخر مطابقة: 28-12-2026 · `index.js` v6.13.0 (worker-builder v4.6.1 — صفر تغيير في مسارات كتابة المخزون) · `index.html` v6.14.3 (تاريخي — الواجهة اتحذفت من الريبو ده)
 🔴 معلّقة: — لا شيء
 
 ## مسائل مفتوحة
 
 ### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
+
+اتغيّر في Worker v6.13.0 (28-12-2026): اللحاق بـ `ecommoda-worker-builder` v4.6.1 — **مفيش أي سطر في مسارات كتابة المخزون اتغيّر** (`setInventoryAbsolute` · `adjustInventory` · `bulk_adjust` · الميتافيلد). ثابت `SHOPIFY_API_VERSION` واحد لـ `shopifyGQL` و`diag` · `diag` فيه «تطبيق شوبيفاي (Custom App)» و«شوبيفاي API version» (المطلوب · الفعلي من هيدر `X-Shopify-API-Version`) و`actualQueryCost` (⑮ — `shopifyGQL` بقت تلتقط تكلفة آخر نداء) · عدد محاولات OAuth بقى الثابت `OAUTH_MAX_ATTEMPTS = 3` (نفس السلوك) · `check-log-values.mjs` → v3.2 القانونية. `audit.min` ما اتغيّرش.
 
 اتغيّر في Worker v6.12.0 (27-12-2026): `barcode` (deprecated) → `barcodes(first: 20)` في list_skus · lookup_barcode · get_bulk_index · get_color_variants — الرد فيه `barcode` = أول قيمة + `barcodes` = كل القيم، و`dupBarcodes` بيفهرس كل القيم. **بعد** الـ bump عن قصد: `ProductVariant.barcodes` موثّق على 2026-10 ومفيش دليل إنه موجود على 2026-01. `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش حي — بعد الـ Promote: باركود مكرر بين متغيّرين بيظهر في النافذة · مسح بالسكانر لسه بيلاقي الصنف.
 
@@ -511,6 +513,6 @@ node <skill>/scripts/js-undef-check.js index.html # Step 9B — الربط
 
 ---
 
-آخر تحديث: 27-12-2026 — 21:15
+آخر تحديث: 28-12-2026 — Worker v6.13.0 · اللحاق بـ worker-builder v4.6.1 (diag: التطبيق والإصدار والتكلفة · `OAUTH_MAX_ATTEMPTS` · ثابت API واحد) — صفر تغيير في كتابة المخزون
 
 </div>
