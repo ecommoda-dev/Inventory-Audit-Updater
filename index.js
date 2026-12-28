@@ -1,11 +1,16 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.12.0
+// inventory-audit-updater-worker — EcomModa v6.13.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
-// skills: worker-builder v3.8.0 · constants v6.5.0 (§1 API Version فقط) · shopify-graphql-helper v3.4.0 (§1B 2026-10 فقط) — 27-12-2026
+// skills: worker-builder v4.6.1 · constants v6.5.0 (§1 API Version فقط) · shopify-graphql-helper v3.4.0 (§1B 2026-10 فقط) — 28-12-2026
 //
+// v6.13.0 — اللحاق بـ worker-builder v4.6.1 (28-12-2026) — **صفر تغيير في مسارات كتابة المخزون**:
+//   🟡 ثابت `SHOPIFY_API_VERSION` واحد لـ `shopifyGQL` و`diag` (كان '2026-10' مكتوب في الـ URL).
+//   🟡 `diag`: سطر «تطبيق شوبيفاي (Custom App)» وسطر «شوبيفاي API version» (المطلوب · الفعلي من هيدر الرد)
+//      + سطر `actualQueryCost` جنب `throttleStatus` (⑮) — `shopifyGQL` بقت تلتقط تكلفة آخر نداء.
+//   🟡 `getAccessToken`: عدد المحاولات بقى الثابت `OAUTH_MAX_ATTEMPTS = 3` (⑯ ②) — نفس السلوك بالظبط.
 // v6.12.0 — `ProductVariant.barcode` (deprecated) → `barcodes` — بعد الـ bump لـ 2026-10 عن قصد: الحقل موثّق على 2026-10
 //   ومفيش دليل إنه موجود على 2026-01، فمايتشحنش مع إصلاحات v6.10.0.
 //   🟠 الباركود (graphql-helper §1B-د — بقرار أحمد): `barcode` (deprecated = أول واحد بس) →
@@ -220,7 +225,8 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.12.0';
+const WORKER_VERSION = '6.13.0';
+const SHOPIFY_API_VERSION = '2026-10';   // ecommoda-constants §1 · مصدر واحد لـ shopifyGQL ولـ diag
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
 //   ok · adjustment · login · logout
@@ -655,10 +661,12 @@ function logParamsFrom(url, tool) {
 // التوكن بيعيش ٢٤ ساعة عند شوبيفاي، والكاش ١٠ دقايق بس. بيتمسح لو شوبيفاي رجّعت 401 (شوف shopifyGQL).
 const TOKEN_TTL_MS = 10 * 60 * 1000;
 let _tokenCache = null;   // { token, at }
+// ⑯ ② — التوكن مشترك بين الـ Workers، فالفشل العابر لازم يتعافى. الاسم مقصود (وصفة الجرد W-oauth-no-retry).
+const OAUTH_MAX_ATTEMPTS = 3;
 async function getAccessToken(env) {
   if (_tokenCache && Date.now() - _tokenCache.at < TOKEN_TTL_MS) return _tokenCache.token;
   let lastErr = null;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= OAUTH_MAX_ATTEMPTS; attempt++) {
     try {
       const token = await fetchAccessToken(env);
       _tokenCache = { token, at: Date.now() };
@@ -667,7 +675,7 @@ async function getAccessToken(env) {
       lastErr = e;
       // أخطاء الإعداد (أسرار/دومين غلط) مفيش فايدة من إعادتها — بس الشبكة و٥xx/٤٢٩
       if (!/شبكة|HTTP (429|5\d\d)/.test(String(e.message))) break;
-      if (attempt < 3) await sleep(500 * attempt);
+      if (attempt < OAUTH_MAX_ATTEMPTS) await sleep(500 * attempt);
     }
   }
   throw lastErr;
@@ -704,6 +712,7 @@ async function fetchAccessToken(env) {
 const PRIO_CACHE_TTL_MS = 5 * 60 * 1000;
 let _prioCache = null;   // { at, body }
 let lastThrottleStatus = null;   // بيتعرض في ?action=diag
+let lastQueryCost = null;        // { op, requested, actual } — تكلفة آخر نداء (⑮) · بيتعرض في ?action=diag
 
 // ملخّص تكلفة الاستعلامات لرد الـ endpoint — للقياس بس (الواجهة مش معتمدة عليه)
 function queryCostSummary(costLog) {
@@ -720,7 +729,7 @@ async function shopifyGQL(env, token, query, variables = {}, label = 'shopifyGQL
   for (;;) {
     let res;
     try {
-      res = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/2026-10/graphql.json`, {
+      res = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`, {
         method: 'POST',
         headers: {
           'Content-Type':           'application/json',
@@ -751,6 +760,10 @@ async function shopifyGQL(env, token, query, variables = {}, label = 'shopifyGQL
     if (data?.extensions?.cost?.throttleStatus) {
       lastThrottleStatus = data.extensions.cost.throttleStatus;
     }
+    if (data?.extensions?.cost) {
+      const c = data.extensions.cost;
+      lastQueryCost = { op: label, requested: c.requestedQueryCost ?? null, actual: c.actualQueryCost ?? null };
+    }
     if (costLog && data?.extensions?.cost) {
       const c = data.extensions.cost;
       costLog.push({ op: label, requested: c.requestedQueryCost ?? null, actual: c.actualQueryCost ?? null });
@@ -774,6 +787,36 @@ async function shopifyGQL(env, token, query, variables = {}, label = 'shopifyGQL
     if (!data.data) throw new Error(`${label}: شوبيفاي رجّعت رد فاضي (data = null)`);
 
     return data;
+  }
+}
+
+// ─── §DIAG::shopifyApp — سطرين إلزاميين في `?action=diag` (Step 5A ⑨) ───
+// ① أنهي Custom App الـ Worker واخد منه صلاحياته ② الإصدار المطلوب ↔ اللي شوبيفاي نفّذت بيه فعلًا.
+// مستقلة بنداءها: مابتحتاجش تعديل في `shopifyGQL`، ومابترميش — الفشل سطر أحمر لوحده.
+async function diagShopifyApp(env, token, apiVersion) {
+  const A = 'تطبيق شوبيفاي (Custom App)', V = 'شوبيفاي API version';
+  try {
+    const resp = await fetch(`https://${env.SHOP_DOMAIN}/admin/api/${apiVersion}/graphql.json`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
+      body: JSON.stringify({ query: '{ currentAppInstallation { app { title apiKey } } }' }),
+    });
+    const served = resp.headers.get('X-Shopify-API-Version');
+    const version = {
+      ok: served === apiVersion, label: V,
+      detail: served
+        ? `المطلوب ${apiVersion} · الفعلي ${served}` + (served === apiVersion ? '' : ' — الأداة شغّالة على إصدار غير المكتوب في الكود')
+        : `المطلوب ${apiVersion} · شوبيفاي ما رجّعتش الهيدر X-Shopify-API-Version`,
+    };
+    const data = await resp.json().catch(() => null);
+    const app = data?.data?.currentAppInstallation?.app;
+    const why = data?.errors?.map?.(e => e.message).join(' | ') || `HTTP ${resp.status}`;
+    return [
+      { ok: !!app?.title, label: A, detail: app?.title ? `${app.title} · Client ID ${app.apiKey}` : `تعذّر — ${why}` },
+      version,
+    ];
+  } catch (e) {
+    return [{ ok: false, label: A, detail: e.message }, { ok: false, label: V, detail: `المطلوب ${apiVersion} · ${e.message}` }];
   }
 }
 
@@ -2013,12 +2056,20 @@ export default {
           } catch (e) {
             push(false, 'شوبيفاي: LOCATION_ID', `FAILED: ${e.message}`);
           }
+
+          // التطبيق والإصدار (Step 5A ⑨) — نفس ثابت SHOPIFY_API_VERSION اللي shopifyGQL بيستخدمه
+          for (const r of await diagShopifyApp(env, diagToken, SHOPIFY_API_VERSION)) push(r.ok, r.label, r.detail);
         }
 
         // ⑤ تكلفة الاستعلام — الاقتراب من السقف مابيبانش غير بانفجار دفعة
         push(true, 'شوبيفاي: throttleStatus',
           lastThrottleStatus
             ? `متاح ${lastThrottleStatus.currentlyAvailable} من ${lastThrottleStatus.maximumAvailable} · استرجاع ${lastThrottleStatus.restoreRate}/ث`
+            : 'لسه مفيش استعلام في الطلب ده');
+        // ⑮ بند منفصل — الرصيد المتبقي ≠ تكلفة آخر نداء (معلومة؛ ok:true زي سطر throttleStatus)
+        push(true, 'شوبيفاي: actualQueryCost (تكلفة آخر نداء)',
+          lastQueryCost
+            ? `${lastQueryCost.op}: ${lastQueryCost.actual ?? '—'} (المطلوب ${lastQueryCost.requested ?? '—'})`
             : 'لسه مفيش استعلام في الطلب ده');
 
         // ⑥ الساعة — بيكشف عيلة «كل الأوقات غلط بساعة» فورًا بدل ما تتكتشف من الشاشة
