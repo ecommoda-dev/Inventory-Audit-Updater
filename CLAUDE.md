@@ -387,7 +387,7 @@ git show 7f0cce9:index.html
 | المهارة | الإصدار وقت آخر تعديل |
 |---|---|
 | ecommoda-worker-builder | v4.6.1 |
-| ecommoda-html-builder | v8.3.1 |
+| ecommoda-html-builder | **v10.7.0** (`Inventory-Audit-Updater.html` في هب المخزن v1.119.0 · 28-12-2026) |
 | ecommoda-constants | v6.5.0 (§1 API Version فقط — باقي البنود ماتراجعتش) |
 | shopify-graphql-helper | v3.4.0 (§1B-ب/ج/د — بنود 2026-10 فقط: `@idempotent` · `changeFromQuantity` · فلتر `unfulfilled` · `barcodes` — باقي البنود ماتراجعتش) |
 
@@ -396,7 +396,10 @@ git show 7f0cce9:index.html
 
 ## مسائل مفتوحة
 
-### 🟡 فجوات مقابل `ecommoda-html-builder` v8.3.1 (مراجعة 12-10-2026)
+### 🟡 فجوات مقابل `ecommoda-html-builder` v10.7.0 (28-12-2026)
+
+- تاب السجل اتنقل لـ `EcoTable` (`mode:'server'` · نفس `logParamsFrom`/`LOG_SORT_COLUMNS`). 🟡 **لسه على محرّك الصفحة `§TBL-JS`:** جداول «أولويات المقاسات» · «أولويات المنتجات» · «جرد لون كامل» · «الجرد الجماعي» (table-engine.md §5) — جداول شغل تفاعلية بتغذّي كتابة المخزون، تتنقل في تمريرة بفحص متصفح فعلي.
+- 🟡 فلتر التاريخ في السجل بيقارن بيوم UTC في الـ Worker (`substr(timestamp,1,10)`) — موجود من قبل، مكتوب في الـ Worker.
 
 اتغيّر في Worker v6.13.0 (28-12-2026): اللحاق بـ `ecommoda-worker-builder` v4.6.1 — **مفيش أي سطر في مسارات كتابة المخزون اتغيّر** (`setInventoryAbsolute` · `adjustInventory` · `bulk_adjust` · الميتافيلد). ثابت `SHOPIFY_API_VERSION` واحد لـ `shopifyGQL` و`diag` · `diag` فيه «تطبيق شوبيفاي (Custom App)» و«شوبيفاي API version» (المطلوب · الفعلي من هيدر `X-Shopify-API-Version`) و`actualQueryCost` (⑮ — `shopifyGQL` بقت تلتقط تكلفة آخر نداء) · عدد محاولات OAuth بقى الثابت `OAUTH_MAX_ATTEMPTS = 3` (نفس السلوك) · `check-log-values.mjs` → v3.2 القانونية. `audit.min` ما اتغيّرش.
 
