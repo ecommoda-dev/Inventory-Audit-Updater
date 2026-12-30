@@ -1,10 +1,13 @@
 // ══════════════════════════════════════════════════════════════
 // §HEADER
-// inventory-audit-updater-worker — EcomModa v6.13.0
+// inventory-audit-updater-worker — EcomModa v6.14.0
 // Account: ecommoda-dev (762c353004e8472b20261fba273bfe8d)
 // D1: DB → ecommoda-dev-logs
 //
 // skills: worker-builder v4.6.1 · constants v6.5.0 (§1 API Version فقط) · shopify-graphql-helper v3.4.0 (§1B 2026-10 فقط) — 28-12-2026
+//
+// v6.14.0 (30-12-2026) — بيانات صحة المخزون: vendor وحركة on_hand في الأولويات،
+// get_logs?view=audit للعدّات المؤكدة، وextra.variantId للجرد الفردي والجماعي فقط.
 //
 // v6.13.0 — اللحاق بـ worker-builder v4.6.1 (28-12-2026) — **صفر تغيير في مسارات كتابة المخزون**:
 //   🟡 ثابت `SHOPIFY_API_VERSION` واحد لـ `shopifyGQL` و`diag` (كان '2026-10' مكتوب في الـ URL).
@@ -225,7 +228,7 @@
 // ══════════════════════════════════════════════════════════════
 
 const TOOL_NAME      = 'inventory_audit';
-const WORKER_VERSION = '6.13.0';
+const WORKER_VERSION = '6.14.0';
 const SHOPIFY_API_VERSION = '2026-10';   // ecommoda-constants §1 · مصدر واحد لـ shopifyGQL ولـ diag
 
 // قيم `type` المسجّلة لهذه الأداة في ecommoda-constants §7:
@@ -933,14 +936,14 @@ async function getAllVariantsForAudit(env, token, costLog = null) {
             id
             sku
             suspended: metafield(namespace: "custom", key: "suspended") { value }
-            product { id status tags title featuredImage { url } suspended: metafield(namespace: "custom", key: "suspended") { value } }
+            product { id status tags title vendor featuredImage { url } suspended: metafield(namespace: "custom", key: "suspended") { value } }
             last_audit_date: metafield(namespace: "custom", key: "last_stock_audit_date") { value }
             inventoryItem {
               id
               tracked
               inventoryLevel(locationId: $loc) {
                 quantities(names: ["available", "committed", "on_hand"]) {
-                  name quantity
+                  name quantity updatedAt
                 }
               }
             }
@@ -977,6 +980,10 @@ async function getAllVariantsForAudit(env, token, costLog = null) {
       };
 
       if (v.product.featuredImage?.url && !productImages[v.product.id]) productImages[v.product.id] = v.product.featuredImage.url;
+      // الجرد بيكتب التاريخ بعد تعديل الكمية. التساوي مش حركة لاحقة.
+      const onHandUpdatedAt = levels.find(l => l.name === 'on_hand')?.updatedAt || null;
+      const lastAuditDate = v.last_audit_date?.value || null;
+      const movementMs = Date.parse(onHandUpdatedAt) - Date.parse(lastAuditDate);
       allVariants.push({
         variantId:     v.id,
         productId:     v.product.id,
@@ -985,7 +992,10 @@ async function getAllVariantsForAudit(env, token, costLog = null) {
         available:     getQty('available'),
         committed:     getQty('committed'),
         onHand:        getQty('on_hand'),
-        lastAuditDate: v.last_audit_date?.value || null,
+        vendor:        v.product.vendor || null,
+        lastAuditDate,
+        onHandUpdatedAt,
+        movedSinceAudit: Number.isFinite(movementMs) ? movementMs > 0 : null,
         inventoryItemId: v.inventoryItem.id,
         productStatus: v.product.status || null,   // v6.6.0 — للفلتر في تاب «أولويات المنتجات»
       });
@@ -2087,6 +2097,35 @@ export default {
 
       // ─── §LOG-ENDPOINTS ───────────────────────────────────
 
+      // قراءة D1 فقط. الواجهة تدمج الـ SKU القديم مع الـ GID قبل اختيار أول عدّة.
+      if (action === 'get_logs' && url.searchParams.get('view') === 'audit') {
+        const from = url.searchParams.get('from');
+        const to = url.searchParams.get('to');
+        const cursor = url.searchParams.get('afterId') ?? '0';
+        const validTime = t => t && Number.isFinite(Date.parse(t)) && new Date(t).toISOString() === t;
+        if (!validTime(from) || !validTime(to) || from >= to ||
+            !/^\d+$/.test(cursor) || !Number.isSafeInteger(Number(cursor))) {
+          return json({ ok: false, error: 'Expected ISO UTC from < to and non-negative integer afterId' }, 400, request);
+        }
+        const { results } = await env.DB.prepare(`
+          SELECT id, timestamp, sku, json_extract(extra, '$.variantId') AS variantId,
+                 value_before AS expected, value_after AS counted,
+                 COALESCE(json_extract(extra, '$.result'), 'success') AS result
+          FROM logs
+          WHERE tool = ? AND type IN (?, ?) AND timestamp >= ? AND timestamp < ? AND id > ?
+            AND COALESCE(json_extract(extra, '$.result'), 'success') IN ('success', 'warning')
+            AND COALESCE(json_extract(extra, '$.mode'), '') <> 'archive'
+          ORDER BY id LIMIT ?
+        `).bind(TOOL_NAME, LOG_TYPE_OK, LOG_TYPE_ADJUSTMENT, from, to,
+                Number(cursor), LOG_EXPORT_MAX + 1).all();
+        const truncated = results.length > LOG_EXPORT_MAX;
+        if (truncated) results.pop();
+        return json({
+          ok: true, entries: results, cap: LOG_EXPORT_MAX, truncated,
+          nextAfterId: truncated ? results[results.length - 1].id : null,
+        }, 200, request);
+      }
+
       if (action === 'get_logs') {
         const p = logParamsFrom(url, TOOL_NAME);
         // 🔴 parseInt('abc') → NaN · Math.min(NaN,100) → NaN → بيوصل لـ D1 كـ bind
@@ -2498,7 +2537,7 @@ export default {
               //    عن الفردي، و`batchId` بيلمّ جلسة المسح الواحدة في السجل.
               extra: {
                 result: status, actions, warnings, error: errorMsg,
-                mode: 'bulk', batchId, stale,
+                mode: 'bulk', batchId, stale, variantId: p.variantId,
                 ...(inProgress ? { inProgress } : {}),
                 ...(scope ? { scope } : {}),
                 counted:   p.counted,
@@ -2618,7 +2657,7 @@ export default {
             valueBefore:  shelfBefore,
             valueAfter:   shelfBefore + deltaInt,
             notes:        notes        || null,
-            extra:        { result: status, actions, warnings, error: errorMsg, ...(inProgress ? { inProgress } : {}) },
+            extra:        { variantId, result: status, actions, warnings, error: errorMsg, ...(inProgress ? { inProgress } : {}) },
           });
         } catch (e) { logged = false; logError = e.message; }
 
@@ -2710,7 +2749,7 @@ export default {
             valueBefore:  shelfQty,
             valueAfter:   shelfQty,
             notes,
-            extra:        { result: status, actions, warnings, error: errorMsg },
+            extra:        { variantId, result: status, actions, warnings, error: errorMsg },
           });
         } catch (e) { logged = false; logError = e.message; }
 
