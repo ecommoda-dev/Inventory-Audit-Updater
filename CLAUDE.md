@@ -4,11 +4,11 @@
 
 > 🗑️ **18-11-2026 — الواجهة المستقلة (`index.html`) اتحذفت** (قرار أحمد). الريبو بقى **Worker فقط**، والواجهة الوحيدة `Inventory-Audit-Updater.html` في `Warehouse-Operations-Center`. رابط GitHub Pages القديم بيدّي `404` **بلا إعادة توجيه**، ومفيش نقطة رجوع مستقلة. ⚠️ أي ذكر تحت لـ«الواجهة المستقلة» / `index.html` / «نقطة رجوع» بيوصف الوضع **قبل الحذف** (تاريخي) — وأي تعديل واجهة بيتعمل في الهب بس.
 
-![version](https://img.shields.io/badge/version-v2.5.0-blue)
+![version](https://img.shields.io/badge/version-v2.5.1-blue)
 
 **بتعمل إيه:** الموظفين بيراجعوا أرصدة المخزون بالباركود/SKU، يصلّحوا الفرق (`adjust_inventory`)، أو يأكّدوا إن الجرد مظبوط (`set_audit_date`) — مع قايمة أولويات جرد وتفاصيل الأوردرات الغير مجهّزة لكل صنف، و**جرد جماعي** (`§BULK`) لرفوف كاملة بالسكانر في جلسة واحدة.
 **مين بيستخدمها:** المخزن
-**الإصدار:** Worker `v6.13.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
+**الإصدار:** Worker `v6.14.0` · الواجهة `v6.14.3` (الواجهة الفعلية في الهب `Warehouse-Operations-Center`)
 
 ## الروابط
 
@@ -44,6 +44,12 @@
 | `get_logs_export` | التصدير لحد `LOG_EXPORT_MAX` + `{cap, total, truncated}` |
 | `diag` | فحص ذاتي بدون كتابة (env · D1 · OAuth · الصلاحيات · LOCATION_ID · تطبيق شوبيفاي (Custom App) · شوبيفاي API version المطلوب · الفعلي · `throttleStatus` · `actualQueryCost` · التوقيت · CORS) |
 | `get_config` | نسخة الـ Worker — الواجهة بتقارنها بـ `MIN_WORKER_VERSION` |
+
+## بيانات صحة المخزون — Worker v6.14.0
+
+- `GET ?action=get_audit_priorities` بنفس الكاش والسقف و`refresh=1`. كل صف زاد عليه `vendor` و`onHandUpdatedAt` (من كمية `on_hand` على موقع الجرد) و`movedSinceAudit` (أحدث من `lastAuditDate` فقط، أو `null` لو أحد التاريخين مش معروف). تعديل الجرد بيسبق كتابة التاريخ. لو آخر عدّة `warning` وتاريخها أحدث، استخدم توقيتها كمرجع بدل الميتافيلد القديم. ما تعتبرش `truncated` تغطية كاملة.
+- `GET ?action=get_logs&view=audit&from=...&to=...&afterId=0` قراءة D1 فقط. الحدّين UTC بصيغة `YYYY-MM-DDTHH:mm:ss.sssZ` من أول الفترة شامل لحد نهايتها غير شامل. ثبّت الحدّين ومرّر `nextAfterId` لحد ما يبقى `null`. الرد `{ok,entries:[{id,timestamp,sku,variantId,expected,counted,result}],cap,truncated,nextAfterId}` بترتيب `id` تصاعدي، سقف الصفحة `LOG_EXPORT_MAX`. بس `ok` و`adjustment` بنتيجة `success` أو `warning`، من غير الأرشفة.
+- المحمّل المشترك يربط بـ `variantId`، وللقديم بس بـ SKU فريد. ما تنسبش SKU ملتبس لمقاس بالتخمين. بعد الدمج اختار أول عدّة حسب `timestamp` ثم `id` لكل مقاس داخل الفترة المطلوبة. اعرض المطابق من إجمالي `expected > 0`، واللي ظهر فيه قطع من إجمالي `expected <= 0`، كل نسبة معاها حجم عينتها. افصل التغطية عن الدقة. العينة الأسبوعية تتسحب من كل المقاسات المؤهلة بما فيها الصفر قبل الفلاتر.
 
 ## D1
 
@@ -401,6 +407,8 @@ git show 7f0cce9:index.html
 - تاب السجل اتنقل لـ `EcoTable` (`mode:'server'` · نفس `logParamsFrom`/`LOG_SORT_COLUMNS`). 🟡 **لسه على محرّك الصفحة `§TBL-JS`:** جداول «أولويات المقاسات» · «أولويات المنتجات» · «جرد لون كامل» · «الجرد الجماعي» (table-engine.md §5) — جداول شغل تفاعلية بتغذّي كتابة المخزون، تتنقل في تمريرة بفحص متصفح فعلي.
 - 🟡 فلتر التاريخ في السجل بيقارن بيوم UTC في الـ Worker (`substr(timestamp,1,10)`) — موجود من قبل، مكتوب في الـ Worker.
 
+اتغيّر في Worker v6.14.0 (30-12-2026): بيانات صحة المخزون في الأولويات وقراءة العدّات من السجل، وإضافة `extra.variantId` للجرد الفردي والجماعي من غير تغيير كتابة المخزون أو إضافة `type`.
+
 اتغيّر في Worker v6.13.0 (28-12-2026): اللحاق بـ `ecommoda-worker-builder` v4.6.1 — **مفيش أي سطر في مسارات كتابة المخزون اتغيّر** (`setInventoryAbsolute` · `adjustInventory` · `bulk_adjust` · الميتافيلد). ثابت `SHOPIFY_API_VERSION` واحد لـ `shopifyGQL` و`diag` · `diag` فيه «تطبيق شوبيفاي (Custom App)» و«شوبيفاي API version» (المطلوب · الفعلي من هيدر `X-Shopify-API-Version`) و`actualQueryCost` (⑮ — `shopifyGQL` بقت تلتقط تكلفة آخر نداء) · عدد محاولات OAuth بقى الثابت `OAUTH_MAX_ATTEMPTS = 3` (نفس السلوك) · `check-log-values.mjs` → v3.2 القانونية. `audit.min` ما اتغيّرش.
 
 اتغيّر في Worker v6.12.0 (27-12-2026): `barcode` (deprecated) → `barcodes(first: 20)` في list_skus · lookup_barcode · get_bulk_index · get_color_variants — الرد فيه `barcode` = أول قيمة + `barcodes` = كل القيم، و`dupBarcodes` بيفهرس كل القيم. **بعد** الـ bump عن قصد: `ProductVariant.barcodes` موثّق على 2026-10 ومفيش دليل إنه موجود على 2026-01. `audit.min` ما اتغيّرش. ⚠️ ما اتجرّبش حي — بعد الـ Promote: باركود مكرر بين متغيّرين بيظهر في النافذة · مسح بالسكانر لسه بيلاقي الصنف.
@@ -516,6 +524,6 @@ node <skill>/scripts/js-undef-check.js index.html # Step 9B — الربط
 
 ---
 
-آخر تحديث: 28-12-2026 — Worker v6.13.0 · اللحاق بـ worker-builder v4.6.1 (diag: التطبيق والإصدار والتكلفة · `OAUTH_MAX_ATTEMPTS` · ثابت API واحد) — صفر تغيير في كتابة المخزون
+آخر تحديث: 30-12-2026 — 11:03
 
 </div>
